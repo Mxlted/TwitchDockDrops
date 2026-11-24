@@ -247,9 +247,10 @@ test('owned browser cleanup covers launch, protocol and acquisition failures', a
 });
 
 test('container issuance owns an authenticated private display and a normal Chromium window', () => {
-  const launch = seedBrowserLaunch('/usr/bin/chromium','/tmp/owned-profile',['about:blank'],true,true);
+  const profile = join(tmpdir(),'owned-profile');
+  const launch = seedBrowserLaunch('/usr/bin/chromium',profile,['about:blank'],true,true);
   assert.equal(launch.executable,'/usr/bin/xvfb-run');
-  assert.deepEqual(launch.args.slice(0,6),['-a','-f','/tmp/owned-profile/Xauthority','-s','-screen 0 1280x800x24 -nolisten tcp','/usr/bin/chromium']);
+  assert.deepEqual(launch.args.slice(0,6),['-a','-f',join(profile,'Xauthority'),'-s','-screen 0 1280x800x24 -nolisten tcp','/usr/bin/chromium']);
   assert.ok(launch.args.includes('--window-size=1200,760'));
   assert.deepEqual(containerRenderingArgs(true),['--disable-gpu']);
   assert.deepEqual(containerRenderingArgs(false),[]);

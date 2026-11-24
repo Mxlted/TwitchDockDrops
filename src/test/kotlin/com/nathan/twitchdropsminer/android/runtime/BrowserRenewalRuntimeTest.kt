@@ -65,6 +65,44 @@ class BrowserRenewalRuntimeTest {
     }
     private fun identity() = ValidatedToken("12345", TwitchWebClientId, username = "fixture_account")
 
+    @Test fun `expired browser proof holds mining and refresh until verified renewal`() = runBlocking {
+        val settings = SettingsRepository(directory)
+        settings.update { it.copy(miningRequested = true, selectedGamePriority = listOf("Albion Online")) }
+        val store = store().also { it.saveTwitchSession(session()) }
+        val previousBytes = Files.readAllBytes(directory.resolve("session.enc"))
+        val renewing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val freshInventory = CompletableDeferred<Unit>()
+        val staleRequests = AtomicInteger()
+        val api = object : TwitchApi by RenewalFixtureApi() {
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
+                if (session.browserContext?.headers?.get("client-integrity") == "fresh-proof") freshInventory.complete(Unit)
+                else staleRequests.incrementAndGet()
+                return CampaignInventory(emptyList())
+            }
+        }
+        val runtime = runtime(store, api, settings) { _, _ ->
+            renewing.complete(Unit)
+            release.await()
+            context(true)
+        }
+        try {
+            runtime.bootstrap()
+            withTimeout(3000) { renewing.await() }
+            withTimeout(3000) { runtime.snapshot.first { it.miningActive && it.currentTask == "Waiting for browser renewal" } }
+            runtime.refreshInventory()
+            runtime.startMining()
+            assertContentEquals(previousBytes, Files.readAllBytes(directory.resolve("session.enc")))
+            release.complete(Unit)
+            withTimeout(3000) { freshInventory.await() }
+            assertEquals(0, staleRequests.get())
+            assertTrue(runtime.snapshot.value.miningActive)
+            assertNull(runtime.snapshot.value.account.browserRenewalNotice)
+            assertFalse(runtime.snapshot.value.account.browserProofExpired)
+            assertEquals(listOf("Albion Online"), settings.settings.value.selectedGamePriority)
+        } finally { release.complete(Unit); runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
     @Test fun `expired cookie restores from encrypted disk only after saved identity validation`() = runBlocking {
         store().saveTwitchSession(session())
         val restored = store()
@@ -142,6 +180,45 @@ class BrowserRenewalRuntimeTest {
             withTimeout(3000) { issued.await() }
             awaitSaved(store)
             assertEquals("fresh-cookie", store().twitchSession()?.browserContext?.sdkCookie?.value)
+            assertFalse(runtime.snapshot.value.miningActive)
+        } finally { runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
+    @Test fun `successive browser renewals retire the previous proof deadline`() = runBlocking {
+        val time = Instant.now().epochSecond
+        fun retained(label: String, captured: Long, expires: Long): BrowserSessionContext {
+            val base = context(true).toJson()
+            return BrowserSessionContext.parse(JsonObject(base - "sdk_cookie" + mapOf(
+                "browser_lease" to JsonPrimitive("12345678-1234-1234-1234-123456789abc"),
+                "captured_at" to JsonPrimitive(captured), "expires_at" to JsonPrimitive(expires),
+                "headers" to JsonObject(base.getValue("headers").jsonObject + ("client-integrity" to JsonPrimitive(label))),
+            )))
+        }
+        val first = retained("first", time - 120, time + 30)
+        val second = retained("second", time - 60, time + 120)
+        val third = retained("third", time, time + 3600)
+        val store = store().also { it.saveTwitchSession(session(first)) }
+        val start = System.nanoTime()
+        val clock = { first.usableUntil.minusSeconds(2).plusNanos(System.nanoTime() - start) }
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val runtime = runtime(store, RenewalFixtureApi(), clock = clock) { previous, _ ->
+            val label = previous.headers.getValue("client-integrity")
+            seen.add(label)
+            when (label) {
+                "first" -> second
+                "second" -> third
+                else -> error("The third proof is not due for renewal")
+            }
+        }
+        try {
+            runtime.bootstrap()
+            withTimeout(3000) {
+                while (store.twitchSession()?.browserContext?.headers?.get("client-integrity") != "third") delay(10)
+            }
+            delay(Duration.between(clock(), first.usableUntil).toMillis().coerceAtLeast(0) + 100)
+            assertEquals(listOf("first", "second"), seen)
+            assertNull(runtime.snapshot.value.account.browserRenewalNotice)
+            assertFalse(runtime.snapshot.value.account.browserProofExpired)
             assertFalse(runtime.snapshot.value.miningActive)
         } finally { runtime.stopMiningAndJoin(shutdown = true) }
     }

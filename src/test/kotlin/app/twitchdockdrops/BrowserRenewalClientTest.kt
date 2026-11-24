@@ -67,6 +67,16 @@ class BrowserRenewalClientTest {
         }
     }
 
+    @Test fun `unreachable companion has a fixed retryable diagnostic`() = runBlocking {
+        val port = MockWebServer().use { it.start(); it.port }
+        BrowserRenewalClient(port).use { client ->
+            val error = assertFailsWith<com.nathan.twitchdropsminer.android.data.model.BrowserServiceUnavailableException> {
+                client.renew(context(), "12345")
+            }
+            assertEquals(com.nathan.twitchdropsminer.android.data.model.BrowserRenewalNotice.ServiceUnreachable.message, error.message)
+        }
+    }
+
     @Test fun `missing retained browser is terminal and revocation is lease scoped`() = runBlocking {
         MockWebServer().use { server ->
             var id = ""

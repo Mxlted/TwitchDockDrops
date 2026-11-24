@@ -21,6 +21,8 @@ data class LoginSession(
     val method: String = "device",
     val username: String? = null,
     val capabilities: SessionCapabilities? = null,
+    val browserRenewalNotice: BrowserRenewalNotice? = null,
+    val browserProofExpired: Boolean = false,
 ) {
     val isAuthenticated: Boolean
         get() = state == LoginState.LoggedIn

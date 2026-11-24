@@ -2,8 +2,10 @@ package app.twitchdockdrops
 
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
 import com.nathan.twitchdropsminer.android.data.model.BrowserLeaseUnavailableException
+import com.nathan.twitchdropsminer.android.data.model.BrowserServiceUnavailableException
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApiException
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApiErrorType
+import java.io.IOException
 import java.time.Duration
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -39,6 +41,8 @@ class BrowserRenewalClient(private val port: Int = 8091) : AutoCloseable {
                 }
                 @Suppress("UNREACHABLE_CODE") error("Browser renewal unavailable.")
             } ?: error("Browser renewal timed out.")
+        } catch (_: IOException) {
+            throw BrowserServiceUnavailableException()
         } finally {
             withContext(NonCancellable) {
                 runCatching { request("release", buildJsonObject { put("id", id) }) }

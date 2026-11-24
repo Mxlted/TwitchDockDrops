@@ -1,6 +1,7 @@
 package app.twitchdockdrops
 
 import com.nathan.twitchdropsminer.android.data.model.AppSettings
+import com.nathan.twitchdropsminer.android.data.model.BrowserRenewalNotice
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
 import com.nathan.twitchdropsminer.android.data.model.Channel
@@ -21,6 +22,19 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class StateJsonTest {
+    @Test fun `browser renewal exposes only the fixed notice and proof status`() {
+        for (notice in BrowserRenewalNotice.entries) {
+            val account = LoginSession(LoginState.LoggedIn, "Connected", method = "browser",
+                browserRenewalNotice = notice, browserProofExpired = true)
+            val encoded = StateJson().encode(RuntimeSnapshot(account = account), AppSettings(), emptyList())
+            val renewal = Json.parseToJsonElement(encoded).jsonObject.getValue("snapshot").jsonObject
+                .getValue("account").jsonObject.getValue("browserRenewal").jsonObject
+            assertEquals(setOf("message", "proofExpired"), renewal.keys)
+            assertEquals(notice.message, renewal.getValue("message").jsonPrimitive.content)
+            assertEquals("true", renewal.getValue("proofExpired").toString())
+        }
+    }
+
     @Test fun `session capabilities are allowlisted separately from progress operation health`() {
         for (policy in com.nathan.twitchdropsminer.android.data.model.SessionCapabilities.entries) {
             val encoded = StateJson().encode(RuntimeSnapshot(

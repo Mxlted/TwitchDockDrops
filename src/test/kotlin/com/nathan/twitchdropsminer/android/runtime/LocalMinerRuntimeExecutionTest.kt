@@ -9,6 +9,8 @@ import com.nathan.twitchdropsminer.android.data.model.Channel
 import com.nathan.twitchdropsminer.android.data.model.LoginState
 import com.nathan.twitchdropsminer.android.data.model.StoredTwitchSession
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
+import com.nathan.twitchdropsminer.android.data.model.BrowserLeaseUnavailableException
+import com.nathan.twitchdropsminer.android.data.model.BrowserRenewalNotice
 import com.nathan.twitchdropsminer.android.data.model.capabilities
 import com.nathan.twitchdropsminer.android.data.network.NetworkStatusProvider
 import com.nathan.twitchdropsminer.android.data.twitch.CurrentDropProgress
@@ -507,6 +509,52 @@ class LocalMinerRuntimeExecutionTest {
             assertEquals(listOf(retainedContext().browserLease),revoked)
             assertNull(store.twitchSession())
         } finally { runtime.stopMiningAndJoin(shutdown=true) }
+    }
+
+    @Test fun `lost browser keeps its reconnect reason across an active watch deadline and Stop`() = runBlocking {
+        val proof = retainedContext(renewed = true)
+        val store = sessionStore().also { it.saveTwitchSession(storedSession().copy(browserContext = proof)) }
+        val settings = SettingsRepository(directory)
+        settings.update { it.copy(miningRequested = true) }
+        val watching = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override val watchPollIntervalSeconds = 10L
+            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken(session.userId, proof.headers.getValue("client-id"))
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(watchCampaign("race", "Status Game")))
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+            override suspend fun pollWatchStream(session: StoredTwitchSession, channel: Channel, isCurrent: () -> Boolean): Boolean {
+                watching.complete(Unit)
+                try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
+            }
+        }
+        val started = System.nanoTime()
+        val runtime = runtime(store, api, settings, clock = { proof.usableUntil.minusSeconds(2).plusNanos(System.nanoTime() - started) },
+            browserRenewal = { _, _ -> watching.await(); attempts.incrementAndGet(); throw BrowserLeaseUnavailableException() })
+        try {
+            runtime.bootstrap()
+            withTimeout(5000) {
+                val early = runtime.snapshot.first { it.account.browserRenewalNotice == BrowserRenewalNotice.BrowserMissing }
+                assertFalse(early.account.browserProofExpired)
+                assertEquals(7L, early.currentChannel?.id)
+                cancelled.await()
+                val paused = runtime.snapshot.first { it.account.browserProofExpired }
+                assertTrue(paused.miningActive)
+                assertEquals(BrowserRenewalNotice.BrowserMissing, paused.account.browserRenewalNotice)
+                assertNull(paused.currentChannel)
+                assertTrue(paused.campaigns.any { it.id == "race" })
+            }
+            runtime.refreshInventory()
+            runtime.selectChannel(7)
+            runtime.stopMining()
+            val stopped = withTimeout(3000) { runtime.snapshot.first { !it.miningActive } }
+            assertEquals(BrowserRenewalNotice.BrowserMissing, stopped.account.browserRenewalNotice)
+            assertFalse(settings.settings.value.miningRequested)
+            assertEquals(1, attempts.get())
+            assertEquals(1, stopped.activity.count { it.title == "Browser proof expired" })
+            assertEquals(proof.browserLease, store.twitchSession()?.browserContext?.browserLease)
+        } finally { runtime.stopMiningAndJoin(shutdown = true) }
     }
 
     @Test fun `missing retained browser preserves credentials and requests reconnect instead of endless retries`() = runBlocking {

@@ -167,6 +167,14 @@ deleting the saved credential; **Reset Twitch Session** signs out and closes the
 Stop mining keeps renewal available without restarting mining when renewal succeeds. Desktop-helper
 sessions retain their existing behavior.
 
+If Activity says **Browser proof expired**, check the account card in Overview or Settings. A temporary
+failure or an unreachable browser service keeps the saved sign-in and retries automatically.
+Use `docker compose -f compose.yaml -f compose.browser.yaml ps -a` to check both services.
+When browser access is restored, mining follows your last Start/Stop choice.
+If the notice says the Docker login browser is no longer available, use **Settings → Reconnect Twitch
+→ Open dashboard login**. Your game priorities and exclusions carry over. **Sign out & reset**
+clears them. Activity records when proof expires and when browser access returns.
+
 Container SDK issuance uses ordinary Chromium on a separate private virtual display. The image already
 includes Xvfb and X authentication; no host display, new port or additional container permission is
 needed. The interactive login browser and retained-browser fallback remain available. Keep both

@@ -3,6 +3,42 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Docker browser proof expiry and recovery - 2026-11-24
+
+The reported watch error came from the local browser proof freshness check. The log established
+that the proof reached its safety margin. The renewal mode, companion restart history and OAuth
+validation result on the reporting server are unknown.
+
+- The runtime pauses watch and inventory work when the current proof becomes unusable. It retains
+  the saved sign-in, campaign progress and Start/Stop choice. A verified replacement resumes
+  requested mining. A missing retained browser directs the operator to **Settings → Reconnect
+  Twitch**, which preserves game priorities and exclusions.
+- Overview, Settings and Activity keep the browser renewal reason visible across watch retries and
+  Stop. A temporary connection failure to the companion retries automatically. The public account
+  notice contains a fixed message and an expiry flag.
+- The upstream comparison covered the previous v2.4.0 reference through
+  [v2.7.0](https://github.com/rangermix/TwitchDropsMiner/releases/tag/v2.7.0) and
+  [main at fcfb39f](https://github.com/rangermix/TwitchDropsMiner/commit/fcfb39f7489c4d9ea17531d95daaa8a63737d604).
+  [Firefox support](https://github.com/rangermix/TwitchDropsMiner/pull/235) addresses interactive
+  login compatibility. Upstream continues to use Chromium for renewal. Open Reward Campaigns are
+  still display-only in this project.
+
+The expiry regression failed on the previous runtime. Offline tests exercise an active watch crossing
+the deadline, preservation of the reconnect reason through Stop, resumption with a newly saved proof,
+and successive renewals.
+
+- Windows, Temurin 21.0.13.1 and Gradle 9.5.1 completed `clean test installDist`.
+  All 311 JVM tests passed across 33 suites. Both distribution launchers were generated.
+- Node 24.21.0 passed 62 tests and skipped the two POSIX process-group checks on Windows. The
+  private-display fixture now uses a profile path native to the test host. All changed scripts
+  passed syntax checks.
+- All 101 server copy files matched their sources by SHA-256. Base and browser-merged Compose
+  configurations validated in the bundle with defaults and with `.env.example`. The local
+  Docker engine was offline. This pass exercised the JVM and synthetic browser cases.
+
+The actual cause of the missed renewal and week-long behavior on the reporting server remain
+unverified. Desktop/mobile presentation and keyboard focus in both themes also need a manual check.
+
 ## Container verification and browser lifecycle repair - 2026-10-29
 
 Started from clean `main` at the requested implementation commit

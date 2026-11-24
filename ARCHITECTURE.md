@@ -177,8 +177,8 @@ network, malformed responses, mismatched identities and inconclusive catalog res
 
 As an alternative to `sdk_cookie`, the encrypted context may contain `browser_lease`, a random UUID
 identifying the one retained browser. These fields are mutually exclusive and absent from public
-state/events/logs. The existing account `statusText` identifies the renewal mode; no public schema
-field was added. `/renew` with a lease captures a different, advancing proof and authenticated Drops
+state/events/logs. The account `statusText` identifies the renewal mode.
+`/renew` with a lease captures a different, advancing proof and authenticated Drops
 evidence in that browser, bound to the original OAuth token/client/device. `/release` discards a
 transfer or cancels a renewal attempt without stopping the retained browser. `/revoke` accepts only
 the matching private lease and closes its browser/profile. Reset, replacement, authoritative expiry,
@@ -203,6 +203,14 @@ replacement login and shutdown cancel renewal and invalidate late results; Stop 
 but prevents it from restarting mining, even if saving Stop fails. An in-memory intent remains authoritative
 for the current process. Renewal storage errors use fixed diagnostics and leave the previous encrypted
 session intact. Shutdown joins renewal cleanup and preserves Start/Stop intent.
+
+The runtime also tracks the same 15-second safety margin used by outgoing browser requests.
+If renewal has not completed by that deadline, the command loop cancels watch and inventory work,
+retains confirmed campaign data, and leaves the saved Start/Stop intent in effect. A queued
+refresh cannot restart work with the old proof. The renewal job continues independently.
+A missing retained browser requires replacement sign-in. A connection failure to the companion
+keeps retrying. Deadline and failure messages carry the session generation so late messages
+cannot pause a replacement login. The runtime records each change in Activity.
 
 Public browser endpoints explicitly serialize only a view ID, state/error, or JPEG image. The worker's
 private status can include captured context but is never proxied wholesale. Worker routes reject
@@ -340,6 +348,10 @@ membership remains server-side for selection and is not included in campaign sta
 
 `snapshot.account.method` is `device`, `android_tv` (experimental), `browser`, or `dashboard` during integrated sign-in. An accepted
 integrated session uses `browser`, since its persisted credential type is the same as the helper's.
+`snapshot.account.browserRenewal` is normally null. During a renewal problem it contains a fixed
+`message` and a `proofExpired` boolean. A notice can arrive while the current proof is still usable.
+At expiry, `miningActive` continues to reflect a pending Start so the Stop control stays available.
+The notice survives unrelated watch errors and Stop. A newly verified session clears it.
 `snapshot.account.username` is nullable public identity from the OAuth validation response's `login`
 field, exposed only while authenticated. Browser and device login save it inside the existing
 encrypted session envelope; older envelopes without it remain readable. Mining validation refreshes

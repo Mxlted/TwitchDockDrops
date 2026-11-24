@@ -137,6 +137,10 @@ private fun LoginSession.toJson(): JsonObject = buildJsonObject {
     put("method", method)
     put("state", state.name.lowercase())
     put("statusText", SafeText.diagnostic(statusText))
+    put("browserRenewal", browserRenewalNotice?.let { notice -> buildJsonObject {
+        put("message", notice.message)
+        put("proofExpired", browserProofExpired)
+    } } ?: JsonNull)
     putNullable("userId", userId)
     putNullable("username", username.takeIf { isAuthenticated })
     putNullable("oauthUrl", oauthUrl?.takeIf(::isExpectedTwitchActivationUrl))

@@ -17,6 +17,9 @@ import com.nathan.twitchdropsminer.android.data.model.RuntimePhase
 import com.nathan.twitchdropsminer.android.data.model.RuntimeSnapshot
 import com.nathan.twitchdropsminer.android.data.model.StoredTwitchSession
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
+import com.nathan.twitchdropsminer.android.data.model.BrowserLeaseUnavailableException
+import com.nathan.twitchdropsminer.android.data.model.BrowserRenewalNotice
+import com.nathan.twitchdropsminer.android.data.model.BrowserServiceUnavailableException
 import com.nathan.twitchdropsminer.android.data.model.inEarningOrder
 import com.nathan.twitchdropsminer.android.data.network.NetworkStatusProvider
 import com.nathan.twitchdropsminer.android.data.twitch.CurrentDropProgress
@@ -164,6 +167,7 @@ class LocalMinerRuntime(
         }
         if (session != null) {
             scheduleBrowserRenewal(session)
+            if (_snapshot.value.account.browserProofExpired) return
             if (miningRequested) {
                 appendActivity(RuntimePhase.LoadingInventory, "Resuming mining after restart")
                 enqueueCoalesced(RuntimeCommand.StartMining())
@@ -188,6 +192,7 @@ class LocalMinerRuntime(
                     is RuntimeCommand.SubmitBrowserSession -> handleSubmitBrowserSession(command)
                     is RuntimeCommand.AuthenticationSucceeded -> handleAuthenticationSucceeded(command)
                     is RuntimeCommand.BrowserRenewed -> handleBrowserRenewed(command)
+                    is RuntimeCommand.BrowserRenewalUpdate -> handleBrowserRenewalUpdate(command)
                     is RuntimeCommand.StartMining -> handleStartMining(command)
                     is RuntimeCommand.StopMining -> handleStopMining(command)
                     RuntimeCommand.RefreshInventory -> handleRefreshInventory()
@@ -334,7 +339,12 @@ class LocalMinerRuntime(
         if (command.persistIntent) {
             persistMiningIntent(requested = true)
         }
+        if (!miningRequested) return // An explicit Stop can precede a queued automatic resume.
         if (authJob?.isActive == true || browserAdmission.pending()) return
+        if (_snapshot.value.account.browserProofExpired) {
+            updateSnapshot(RuntimePhase.Idle, "Waiting for browser renewal") { it.copy(miningActive = true) }
+            return
+        }
         if (miningJob?.isActive == true) {
             return
         }
@@ -465,6 +475,7 @@ class LocalMinerRuntime(
     private suspend fun handleRefreshInventory() {
         if (shuttingDown) return
         if (authJob?.isActive == true || browserAdmission.pending()) return
+        if (_snapshot.value.account.browserProofExpired) return
         if (miningJob?.isActive == true) {
             inventoryRefreshRequests.update { it + 1L }
             _snapshot.update {
@@ -906,17 +917,30 @@ class LocalMinerRuntime(
         else -> fallback
     }
 
-    private fun scheduleBrowserRenewal(session: StoredTwitchSession) {
+    private suspend fun scheduleBrowserRenewal(session: StoredTwitchSession) {
         browserRenewalJob?.cancel(); browserRenewalJob = null
         if (session.capabilities.renewal == "refresh_token") { scheduleTvRenewal(session); return }
-        val renew = browserRenewal ?: return
         val context = session.browserContext ?: return
         val cookie = context.sdkCookie
         browserLease = context.browserLease
-        if (cookie == null && context.browserLease == null) return // Desktop helpers own their leases.
         if (shuttingDown) return
         val generation = sessionGeneration
+        val renew = browserRenewal
+        val notice = when {
+            cookie == null && context.browserLease == null -> BrowserRenewalNotice.HelperRequired
+            renew == null -> BrowserRenewalNotice.ServiceDisabled
+            else -> BrowserRenewalNotice.Waiting
+        }
+        val expiry = RuntimeCommand.BrowserRenewalUpdate(generation, notice, proofExpired = true)
+        val alreadyExpired = !now().isBefore(context.usableUntil)
+        if (alreadyExpired) handleBrowserRenewalUpdate(expiry)
         browserRenewalJob = scope.launch(RuntimeOperationGuard { generation == sessionGeneration && !shuttingDown }) {
+            // Renewal can be running or backing off when the current proof reaches its deadline.
+            if (!alreadyExpired) launch {
+                delay(Duration.between(now(), context.usableUntil).toMillis() + 1)
+                runtimeCommands.send(expiry)
+            }
+            if (renew == null || notice != BrowserRenewalNotice.Waiting) return@launch
             delay(Duration.between(now(), context.expiresAt.minusSeconds(300)).toMillis()
                 .coerceAtLeast(browserRenewalMinimumDelay.toMillis()))
             var retry = 15_000L
@@ -954,8 +978,8 @@ class LocalMinerRuntime(
                 } catch (error: CancellationException) { throw error }
                 catch (error: Throwable) {
                     if (generation != sessionGeneration || shuttingDown) return@launch
-                    if (error is com.nathan.twitchdropsminer.android.data.model.BrowserLeaseUnavailableException) {
-                        updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) { it.copy(error = error.message) }
+                    if (error is BrowserLeaseUnavailableException) {
+                        runtimeCommands.send(RuntimeCommand.BrowserRenewalUpdate(generation, BrowserRenewalNotice.BrowserMissing))
                         return@launch
                     }
                     if (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken) {
@@ -963,12 +987,43 @@ class LocalMinerRuntime(
                         return@launch
                     }
                     // No upstream bodies, seed values or browser diagnostics enter public state/logs.
-                    updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) { it.copy(error = "Automatic Twitch session renewal is temporarily unavailable; retrying. Saved credentials were preserved.") }
+                    val problem = if (error is BrowserServiceUnavailableException) BrowserRenewalNotice.ServiceUnreachable else BrowserRenewalNotice.Retrying
+                    runtimeCommands.send(RuntimeCommand.BrowserRenewalUpdate(generation, problem))
                     delay(retry)
                     retry = (retry * 2).coerceAtMost(300_000)
                 }
             }
         }
+    }
+
+    private suspend fun handleBrowserRenewalUpdate(command: RuntimeCommand.BrowserRenewalUpdate) {
+        if (command.generation != sessionGeneration || shuttingDown) return
+        val account = _snapshot.value.account
+        val pause = command.proofExpired && !account.browserProofExpired
+        // The deadline must preserve a more specific explanation from an earlier attempt.
+        val notice = if (command.proofExpired) account.browserRenewalNotice ?: command.notice else command.notice
+        if (!pause && notice == account.browserRenewalNotice) return
+        if (pause) {
+            miningRunGeneration++
+            inventoryRefreshRunGeneration++
+            miningJob?.cancel(); miningJob = null
+            inventoryRefreshJob?.cancel(); inventoryRefreshJob = null
+            waitingForNetwork = false
+        }
+        _snapshot.update { current ->
+            val updated = current.copy(
+                account = current.account.copy(browserRenewalNotice = notice, browserProofExpired = pause || current.account.browserProofExpired),
+                error = notice.message, lastUpdate = now(),
+            )
+            if (!pause) updated else updated.copy(
+                phase = if (miningRequested) RuntimePhase.Idle else RuntimePhase.Stopped,
+                currentTask = if (miningRequested) "Waiting for browser renewal" else "Local miner stopped",
+                miningActive = miningRequested, currentChannel = null, activeCampaign = null, activeDrop = null,
+                channels = current.channels.map { it.copy(watching = false) }, channelSearchInProgress = false,
+                progressStatus = "not_checked", progressStatusDetail = null,
+            )
+        }
+        appendActivity(RuntimePhase.Idle, if (pause) "Browser proof expired" else "Browser renewal needs attention", notice.message)
     }
 
     private fun scheduleTvRenewal(session: StoredTwitchSession) {
@@ -1043,7 +1098,9 @@ class LocalMinerRuntime(
         }
         cancelForBrowserAuthentication()
         browserAdmission.clear()
+        val recovering = _snapshot.value.account.browserRenewalNotice != null
         installAuthenticatedSession(command.session)
+        if (recovering) appendActivity(RuntimePhase.Idle, "Twitch browser access restored")
         command.completed.complete(Unit)
     }
 
@@ -1146,7 +1203,7 @@ class LocalMinerRuntime(
     fun selectChannel(channelId: Long) {
         val current = _snapshot.value
         if (
-            !current.isRunning ||
+            !current.isRunning || current.account.browserProofExpired ||
             current.watchingChannel?.id == channelId ||
             current.account.userId?.let { !twitchApiClient.isChannelAllowed(it, channelId) } == true ||
             current.channels.none { channel -> channel.id == channelId }
@@ -4003,6 +4060,7 @@ private sealed interface RuntimeCommand {
     data class TwitchEventHint(val sessionGeneration: Long, val miningGeneration: Long) : RuntimeCommand
     data class BrowserRenewed(val generation: Long, val session: StoredTwitchSession,
         val completed: CompletableDeferred<Unit>) : RuntimeCommand
+    data class BrowserRenewalUpdate(val generation: Long, val notice: BrowserRenewalNotice, val proofExpired: Boolean = false) : RuntimeCommand
     data object StartBrowserAuthentication : RuntimeCommand
     data class StartManagedBrowserAuthentication(val completed: CompletableDeferred<String>) : RuntimeCommand
     data class SubmitBrowserSession(val ticket: String, val context: BrowserSessionContext,
@@ -4037,6 +4095,7 @@ private sealed interface RuntimeCommand {
 private val RuntimeCommand.label: String
     get() = when (this) {
         is RuntimeCommand.BrowserRenewed -> "renew browser session"
+        is RuntimeCommand.BrowserRenewalUpdate -> "update browser renewal status"
         RuntimeCommand.StartBrowserAuthentication -> "start browser login"
         is RuntimeCommand.StartManagedBrowserAuthentication -> "start dashboard login"
         is RuntimeCommand.SubmitBrowserSession -> "verify browser login"
@@ -4055,6 +4114,7 @@ private val RuntimeCommand.label: String
 private val RuntimeCommand.coalescingKey: String?
     get() = when (this) {
         is RuntimeCommand.BrowserRenewed -> null
+        is RuntimeCommand.BrowserRenewalUpdate -> null
         RuntimeCommand.StartBrowserAuthentication -> "start-browser-login"
         is RuntimeCommand.StartManagedBrowserAuthentication -> null
         is RuntimeCommand.SubmitBrowserSession -> null

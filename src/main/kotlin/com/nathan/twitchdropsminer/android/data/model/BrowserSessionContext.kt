@@ -16,8 +16,9 @@ class BrowserSessionContext private constructor(
 ) {
     val accessToken: String get() = headers.getValue("authorization").removePrefix("OAuth ")
     val deviceId: String get() = headers["x-device-id"] ?: headers.getValue("device-id")
+    val usableUntil: Instant get() = expiresAt.minusSeconds(15)
     fun requireFresh(now: Instant = Instant.now()) {
-        require(expiresAt.isAfter(now.plusSeconds(15))) { "Browser session proof expired; keep the browser service or desktop helper running, or reconnect Twitch." }
+        require(now.isBefore(usableUntil)) { "Browser session proof expired; keep the browser service or desktop helper running, or reconnect Twitch." }
     }
     fun toJson(): JsonObject = buildJsonObject {
         put("version", 1)
@@ -74,7 +75,17 @@ class BrowserSessionContext private constructor(
     }
 }
 
-class BrowserLeaseUnavailableException : IllegalStateException("The Docker login browser is no longer available. Reconnect Twitch; saved credentials were preserved.")
+enum class BrowserRenewalNotice(val message: String) {
+    Waiting("Waiting for Docker to renew Twitch browser access."),
+    Retrying("Automatic Twitch session renewal is temporarily unavailable. Docker will retry. Saved credentials were preserved."),
+    ServiceUnreachable("The miner cannot reach the Docker browser service. Check that both services are running. Renewal will retry automatically."),
+    BrowserMissing("The Docker login browser is no longer available. Choose Reconnect Twitch in Settings to sign in again."),
+    ServiceDisabled("Docker browser renewal is disabled. Enable the browser service or reconnect Twitch in Settings."),
+    HelperRequired("Waiting for the desktop login helper. If the helper session has ended, reconnect Twitch in Settings."),
+}
+
+class BrowserLeaseUnavailableException : IllegalStateException(BrowserRenewalNotice.BrowserMissing.message)
+class BrowserServiceUnavailableException : IllegalStateException(BrowserRenewalNotice.ServiceUnreachable.message)
 
 /** The only persisted browser cookie: fixed SDK host/name/path, never a general cookie jar. */
 class BrowserSdkCookie private constructor(val value: String, val expiresAt: Instant) {

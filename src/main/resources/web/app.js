@@ -217,7 +217,10 @@ function renderTopbar() {
   const active = snapshot.miningActive;
   let tone = "is-idle";
   let label = "Not connected";
-  if (authenticated && active) {
+  if (authenticated && active && snapshot.account.browserRenewal?.proofExpired) {
+    tone = "is-waiting";
+    label = "Waiting for browser renewal";
+  } else if (authenticated && active) {
     tone = "is-live";
     label = snapshot.currentChannel ? `Watching @${snapshot.currentChannel.name}` : "Looking for a channel";
   } else if (authenticated) {
@@ -288,7 +291,7 @@ function renderOverview(data) {
   const activeDrop = snapshot.activeDrop;
   return `
     <div class="page-stack">
-      ${snapshot.error ? renderError(snapshot.error) : ""}
+      ${snapshot.error && snapshot.error !== account.browserRenewal?.message ? renderError(snapshot.error) : ""}
       ${renderAccountOverview(account)}
       <div class="stat-grid">
         ${renderStat("Claimed this session", snapshot.dropsClaimedThisSession, "drops claimed by the miner", "twitch", dropletIcon())}
@@ -336,8 +339,9 @@ function renderAccountOverview(account, showSettings = true) {
     .filter(Boolean).join(" · ");
   return `<section class="soft-card account-overview" aria-label="Signed-in Twitch account">
     <span class="account-avatar" aria-hidden="true">${esc(initials)}</span>
-    <div class="account-identity"><p>${ui.preview ? "Preview account" : "Signed in to Twitch"}</p>
-      <h2>${esc(identity)}</h2><p>${esc(details)}</p>${account.capabilities?.renewal === "refresh_token" ? `<p>${esc(account.statusText)}</p>` : ""}</div>
+    <div class="account-identity"><p>${ui.preview ? "Preview account" : account.browserRenewal?.proofExpired ? "Saved Twitch account" : "Signed in to Twitch"}</p>
+      <h2>${esc(identity)}</h2><p>${esc(details)}</p>${account.capabilities?.renewal === "refresh_token" ? `<p>${esc(account.statusText)}</p>` : ""}
+      ${account.browserRenewal?.message ? `<p role="status">${esc(account.browserRenewal.message)}</p>` : ""}</div>
     ${showSettings ? '<button class="tiny-button account-manage" data-view="settings" type="button">Account settings</button>' : ""}
   </section>`;
 }
@@ -543,6 +547,10 @@ function renderChannelPicker(channels, searching) {
 
 function renderEmptyWatch(snapshot) {
   const active = snapshot.miningActive;
+  if (snapshot.account.browserRenewal?.proofExpired) {
+    return `<div class="empty-state"><div>${emptyIcon()}<h3>${active ? "Watching is paused" : "The miner is stopped"}</h3>
+      <p>${active ? "Watching will resume when browser access is verified. You can still stop the miner." : "Your saved games and exclusions are available while the browser reconnects."}</p></div></div>`;
+  }
   const hasCampaigns = snapshot.campaigns.length > 0;
   const title = active ? "Looking for work" : hasCampaigns ? "The miner is stopped" : "No campaigns loaded";
   const detail = active
@@ -912,7 +920,7 @@ function renderSettings(data) {
           <div class="section-head"><div><h2>Service</h2><p>This container and its Twitch connection.</p></div></div>
           <div class="fact-list">
             ${renderFactRow("Twitch account", snapshot.account.statusText || (authenticated ? "Signed in" : "Not connected"))}
-            ${renderFactRow("Miner", snapshot.miningActive ? "Running" : "Stopped")}
+            ${renderFactRow("Miner", snapshot.miningActive && snapshot.account.browserRenewal?.proofExpired ? "Waiting for browser renewal" : snapshot.miningActive ? "Running" : "Stopped")}
             ${renderFactRow("Phase", capitalize(snapshot.phase) || "—")}
             ${renderFactRow("Version", data.server.version || "—")}
             ${renderFactRow("Uptime", formatDuration(data.server.uptimeSeconds))}

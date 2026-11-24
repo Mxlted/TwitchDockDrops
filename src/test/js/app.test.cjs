@@ -18,6 +18,26 @@ function client(fetch = () => { throw new Error('Unexpected request'); }) {
   return context.client;
 }
 
+test('browser renewal guidance survives unrelated errors and an explicit Stop', () => {
+  const c = client();
+  const data = c.previewState();
+  const snapshot = data.snapshot;
+  snapshot.account.browserRenewal = {message:'Reconnect Twitch in Settings <saved>', proofExpired:true};
+  snapshot.activeCampaign = null;
+  snapshot.activeDrop = null;
+  snapshot.currentChannel = null;
+  snapshot.error = snapshot.account.browserRenewal.message;
+  const overview = c.renderOverview(data);
+  assert.match(overview, /Watching is paused/);
+  assert.equal(overview.split('Reconnect Twitch in Settings &lt;saved&gt;').length, 2);
+  snapshot.error = 'A different error';
+  assert.match(c.renderOverview(data), /A different error/);
+  assert.match(c.renderSettings(data), /Waiting for browser renewal/);
+  snapshot.miningActive = false;
+  assert.match(c.renderOverview(data), /The miner is stopped/);
+  assert.match(c.renderSettings(data), /Reconnect Twitch in Settings &lt;saved&gt;/);
+});
+
 test('TV capabilities distinguish unsupported views and explain renewal and catalog coverage', () => {
   const c = client();
   const data = c.previewState();

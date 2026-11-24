@@ -95,6 +95,8 @@ server/browser restarts. An expired SDK cookie can be replaced after Twitch conf
 new proof and campaign access must still pass verification. Otherwise the service retains its signed-in browser
 for renewal; your computer can be off, but reconnect after either Docker service restarts. Settings
 shows the active renewal mode. Reconnect once after upgrading to use this behavior.
+If browser access expires while watching, the account card shows whether Docker is retrying or needs
+another sign-in. Use **Settings → Reconnect Twitch** to keep your game priorities and exclusions.
 See [browser login](./OPERATIONS.md#browser-login) for setup and troubleshooting.
 For Debian running inside Proxmox LXC, see the [LXC setup notes](./OPERATIONS.md#debian-docker-inside-proxmox-lxc).
 
