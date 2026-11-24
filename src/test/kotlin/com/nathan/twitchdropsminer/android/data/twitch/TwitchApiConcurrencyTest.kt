@@ -12,6 +12,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -21,14 +24,16 @@ import okhttp3.mockwebserver.RecordedRequest
 class TwitchApiConcurrencyTest {
     @Test
     fun `slow allowed-channel lookup does not block later work behind a fixed batch`() = runBlocking {
+        val names = listOf("slow", "two", "three", "four", "five", "six", "seven", "eight")
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val body = request.body.readUtf8()
+                val login = requestedLogin(request)
+                val id = names.indexOf(login) + 1
                 val response = MockResponse().setBody(
-                    """{"data":{"user":{"id":"123","displayName":"channel","stream":{"id":"broadcast","viewersCount":1},"broadcastSettings":{"game":{"id":"game","displayName":"Game"},"title":"Live"}}}}""",
+                    """{"data":{"user":{"id":"$id","login":"$login","stream":{"id":"broadcast","viewersCount":1},"broadcastSettings":{"game":{"id":"game","displayName":"Game"},"title":"Live"}}}}""",
                 )
-                return if (body.contains("slow")) {
+                return if (login == "slow") {
                     response.setBodyDelay(900, TimeUnit.MILLISECONDS)
                 } else {
                     response
@@ -49,8 +54,7 @@ class TwitchApiConcurrencyTest {
                 gameName = "Game",
                 linked = true,
                 active = true,
-                allowedChannels = listOf("slow", "two", "three", "four", "five", "six", "seven", "eight")
-                    .mapIndexed { index, name -> Channel((index + 1).toLong(), name, aclBased = true) },
+                allowedChannels = names.mapIndexed { index, name -> Channel((index + 1).toLong(), name, aclBased = true) },
             )
             val pending = async { client.fetchEligibleChannels(session(), campaign) }
 
@@ -69,14 +73,15 @@ class TwitchApiConcurrencyTest {
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val body = request.body.readUtf8()
-                val stream = if (body.contains("\"channel\":\"channel-23\"")) {
+                val login = requestedLogin(request)
+                val id = login.removePrefix("channel-")
+                val stream = if (login == "channel-23") {
                     """{"id":"broadcast-23","viewersCount":1}"""
                 } else {
                     "null"
                 }
                 return MockResponse().setBody(
-                    """{"data":{"user":{"id":"123","login":"channel-23","displayName":"Channel","stream":$stream,"broadcastSettings":{"game":{"id":"game","displayName":"Game"},"title":"Live"}}}}""",
+                    """{"data":{"user":{"id":"$id","login":"$login","displayName":"Channel","stream":$stream,"broadcastSettings":{"game":{"id":"game","displayName":"Game"},"title":"Live"}}}}""",
                 )
             }
         }
@@ -107,6 +112,9 @@ class TwitchApiConcurrencyTest {
             server.shutdown()
         }
     }
+
+    private fun requestedLogin(request: RecordedRequest): String =
+        Json.parseToJsonElement(request.body.readUtf8()).jsonObject.getValue("variables").jsonObject.getValue("channel").jsonPrimitive.content
 
     private fun session() = StoredTwitchSession("token", "123", "device", Instant.EPOCH)
 }

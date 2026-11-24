@@ -135,6 +135,7 @@ class SettingsRepository(dataDirectory: Path) {
                 runInForeground = root.boolean("runInForeground", true),
                 keepActiveScreenMode = root.boolean("keepActiveScreenMode", false),
                 fallbackToOtherGames = root.boolean("fallbackToOtherGames", true),
+                preferFollowedChannels = root.boolean("preferFollowedChannels", false),
                 autoModePriorityOrder = root.stringList("autoModePriorityOrder")
                     .mapNotNull(AutoModePriority::fromStorageKey),
                 allowedRewardTypes = root.stringList("allowedRewardTypes").toSet(),
@@ -204,6 +205,7 @@ class SettingsRepository(dataDirectory: Path) {
             put("runInForeground", settings.runInForeground)
             put("keepActiveScreenMode", settings.keepActiveScreenMode)
             put("fallbackToOtherGames", settings.fallbackToOtherGames)
+            put("preferFollowedChannels", settings.preferFollowedChannels)
             put("autoModePriorityOrder", settings.autoModePriorityOrder.map { it.storageKey }.toJsonArray())
             put("excludedCampaignIds", settings.excludedCampaignIds.sorted().toJsonArray())
             put("selectedCampaignIds", settings.selectedCampaignIds.sorted().toJsonArray())

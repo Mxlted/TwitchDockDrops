@@ -12,4 +12,7 @@ data class RewardCampaign(
     val startsAt: Instant,
     val endsAt: Instant,
     val rewardNames: List<String>,
+    val rewardGroups: List<RewardGroup> = emptyList(),
 )
+
+data class RewardGroup(val id: String, val rewardNames: List<String>, val timesEarned: Int? = null)

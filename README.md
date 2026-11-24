@@ -33,7 +33,9 @@ you care about, and leave the miner to handle the rest.
 - **Channel hunting and recovery:** finds compatible live channels and moves on when progress stalls.
 - **Persistent game priorities:** save categories before their next campaign, set their order, and let
   Auto Mode find useful fallback work.
-- **Automatic claiming:** attempts to claim completed Drops and retries temporary failures.
+- **Automatic claiming:** attempts to claim completed Drops and retries temporary failures. Completed game
+  rewards wait when Twitch reports the game account is unlinked. Badge- and emote-only drops can
+  still be claimed.
 - **Claim history and recovery:** saves account-specific history and pending intent, reconciling uncertain
   claims with Twitch inventory after interruptions.
 - **Individual reward filters:** choose observed reward types and exclude reward names while preserving
@@ -107,14 +109,16 @@ The interface is a flat, Twitch-purple dashboard that keeps the important parts 
 - **Header** shows the miner state on every page with Start/Stop, refresh, and theme controls.
 - **Overview** shows a compact signed-in account card with your Twitch username, account ID, and
   sign-in method, plus session stats, the current Drop with progress and an estimated finish time,
-  every drop in the active campaign, recent activity, and the server-ranked **Up next** queue.
+  every drop in the active campaign, recent activity, and the server-ranked **Up next** queue with
+  reward artwork and confirmed minutes toward the next drop.
 - **Campaigns** lets you search, filter, and sort active or upcoming campaigns, expand their drops and
   rewards, check end dates, open account-link pages, and exclude campaigns. Campaign names link to
   their Twitch campaign in a new tab, including in Now watching and Up next. Lists use 24-row pages.
   **Open Reward Campaigns** appears in a compact panel beside the list on wide desktops and below it
   on smaller screens. Browse four reward campaigns per page, expand **Details** for descriptions and
-  all reward names, or hide the panel contents. These promotions are view-only; complete any earning
-  or redemption steps on Twitch.
+  all reward names, or hide the panel contents. **Times earned** shows the number of grants Twitch
+  reports for each reward group. These promotions are view-only. Complete any earning or redemption
+  steps on Twitch.
 - **Game & category priorities** saves favorites even without a current campaign. Add an exact Twitch
   category name, reorder with arrows or a rank number, and keep its place when a new campaign returns.
   **All Twitch categories** searches Twitch on demand, including games without Drops campaigns or
@@ -126,7 +130,8 @@ The interface is a flat, Twitch-purple dashboard that keeps the important parts 
 - **Activity** explains what the miner selected, refreshed, watched, or claimed, above the runtime log.
 - **Claim history** shows saved confirmations and claims awaiting reconciliation for your current account.
 - **Settings** controls timing, Auto Mode order, fallback behavior, and resets, and reports the
-  service version, uptime, and Twitch connection.
+  service version, uptime, and Twitch connection. Enable **Prefer channels I follow** to favor a
+  followed stream when the available rewards match. The preference defaults to off.
 - **Switch channel** opens a compatible live-channel picker. The current channel keeps running until
   you select an alternative.
 - Views are bookmarkable (`/#campaigns`), and an offline banner appears if the local host stops

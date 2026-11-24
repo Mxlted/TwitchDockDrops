@@ -2258,7 +2258,7 @@ class LocalMinerRuntime(
             it.copy(error = null)
         }
         val discovered = try {
-            loadChannels(session, campaign)
+            loadChannels(session, campaign, liveFollows(session))
         } catch (error: ChannelDiscoveryUnavailableException) {
             return CompatibleChannelSearch(
                 channels = listOf(originalChannel),
@@ -2269,6 +2269,7 @@ class LocalMinerRuntime(
         val alternatives = EligibleChannelSelector.candidates(
             channels = discovered,
             skippedChannelIds = failedChannelSkips.keys + originalChannel.id,
+            eligibleCampaigns = campaignsForFollowPreference(discovered),
         )
         val availableChannels = listOf(originalChannel) + alternatives
         return CompatibleChannelSearch(
@@ -2339,6 +2340,7 @@ class LocalMinerRuntime(
             campaignSnapshot = campaignSnapshot,
             selectionCampaigns = campaignSnapshot,
             decision = decision,
+            followedChannels = if (decision is CampaignCandidateDecision.Try) liveFollows(session) else emptyList(),
         )
     }
 
@@ -2371,6 +2373,7 @@ class LocalMinerRuntime(
         campaignSnapshot: List<Campaign>,
         selectionCampaigns: List<Campaign>,
         decision: CampaignCandidateDecision,
+        followedChannels: List<Channel>,
     ): CampaignWorkSelection =
         when (decision) {
             is CampaignCandidateDecision.Idle -> CampaignWorkSelection.Idle(decision)
@@ -2381,6 +2384,7 @@ class LocalMinerRuntime(
                     session = session,
                     campaignSnapshot = campaignSnapshot,
                     decision = decision,
+                    followedChannels = followedChannels,
                 )
                 if (work != null) {
                     CampaignWorkSelection.Selected(work)
@@ -2390,6 +2394,7 @@ class LocalMinerRuntime(
                         session = session,
                         campaignSnapshot = campaignSnapshot,
                         selectionCampaigns = selectionCampaigns,
+                        followedChannels = followedChannels,
                         decision = CampaignPrioritySelector.afterNoChannelDecision(
                             settings,
                             selectionCampaigns,
@@ -2430,6 +2435,7 @@ class LocalMinerRuntime(
         session: StoredTwitchSession,
         campaignSnapshot: List<Campaign>,
         decision: CampaignCandidateDecision.Try,
+        followedChannels: List<Channel>,
     ): SelectedCampaignWork? {
         pruneExpiredChannelSkips(now())
         for (candidate in decision.candidates) {
@@ -2450,7 +2456,7 @@ class LocalMinerRuntime(
 
             updateSnapshot(RuntimePhase.FindingChannel, "Finding eligible live channels")
             val channels = try {
-                loadChannels(session, candidate)
+                loadChannels(session, candidate, followedChannels)
             } catch (_: ChannelDiscoveryUnavailableException) {
                 appendDebug("Selection skipped ${candidate.gameName}: channel discovery failed; trying the next candidate.")
                 continue
@@ -2458,6 +2464,7 @@ class LocalMinerRuntime(
             val selectedChannel = EligibleChannelSelector.select(
                 channels = channels,
                 skippedChannelIds = failedChannelSkips.keys,
+                eligibleCampaigns = campaignsForFollowPreference(channels),
             )
             if (selectedChannel != null) {
                 return SelectedCampaignWork(
@@ -2489,10 +2496,11 @@ class LocalMinerRuntime(
         decisions: List<CampaignCandidateDecision.Try>,
         skippedChannelIds: Set<Long>,
     ): SelectedCampaignWork? {
+        val followedChannels = liveFollows(session)
         for (decision in decisions) {
             for (candidate in decision.candidates) {
                 val channels = try {
-                    twitchApiClient.fetchEligibleChannels(session, candidate).also {
+                    twitchApiClient.fetchEligibleChannels(session, candidate, followedChannels = followedChannels).also {
                         ensureCurrentOperation()
                     }.filter { twitchApiClient.isChannelAllowed(session.userId, it.id) }
                 } catch (error: CancellationException) {
@@ -2506,6 +2514,7 @@ class LocalMinerRuntime(
                 val selectedChannel = EligibleChannelSelector.select(
                     channels = channels,
                     skippedChannelIds = skippedChannelIds,
+                    eligibleCampaigns = campaignsForFollowPreference(channels),
                 ) ?: continue
                 return SelectedCampaignWork(
                     campaign = candidate,
@@ -2553,12 +2562,17 @@ class LocalMinerRuntime(
         }
         ensureCurrentOperation()
         claimHistory.reconcile(session.userId, loaded.campaigns)
-        val campaigns = if (loaded.publicCatalog) {
+        val previousUnlinked = previousCampaigns.filter { it.unlinkedForClaims }.mapTo(mutableSetOf()) { it.id }
+        val campaigns = (if (loaded.publicCatalog) {
             com.nathan.twitchdropsminer.android.data.twitch.retainTvInventory(previousCampaigns, loaded, now())
         } else if (loaded.isPartial) {
             mergePartialInventory(previousCampaigns, loaded.campaigns)
         } else {
             loaded.campaigns
+        }).map { campaign ->
+            // A partial account reading cannot release an earlier claim deferral.
+            if (!campaign.linkStatusKnown && campaign.id in previousUnlinked) campaign.copy(previouslyUnlinked = true)
+            else campaign
         }
         // This guarded inventory operation is the only source of display-only rewards.
         // A partial/missing rewards field preserves prior details and marks them stale.
@@ -2586,12 +2600,24 @@ class LocalMinerRuntime(
         return CampaignLoadResult(campaigns, settings, warning = warning)
     }
 
+    private suspend fun liveFollows(session: StoredTwitchSession): List<Channel> =
+        if (settingsRepository.settings.value.preferFollowedChannels) {
+            twitchApiClient.fetchLiveFollowedChannels(session).also { ensureCurrentOperation() }
+        } else emptyList()
+
+    private fun campaignsForFollowPreference(channels: List<Channel>): List<Campaign> {
+        val settings = settingsRepository.settings.value
+        if (!settings.preferFollowedChannels || channels.none { it.followed } || channels.all { it.followed }) return emptyList()
+        return CampaignPrioritySelector.orderedCandidates(settings, snapshot.value.campaigns, now())
+    }
+
     private suspend fun loadChannels(
         session: StoredTwitchSession,
         campaign: Campaign,
+        followedChannels: List<Channel>,
     ): List<Channel> {
         return try {
-            twitchApiClient.fetchEligibleChannels(session, campaign).also {
+            twitchApiClient.fetchEligibleChannels(session, campaign, followedChannels = followedChannels).also {
                 ensureCurrentOperation()
             }.filter { twitchApiClient.isChannelAllowed(session.userId, it.id) }
         } catch (error: CancellationException) {
@@ -3200,7 +3226,7 @@ private fun RuntimeSnapshot.matchesActiveWatch(
 
 internal fun Campaign.awaitingTvClaimEvidence(): Boolean = publicCatalog && drops.any {
     // Retained minutes come only from prior Twitch observations, never an estimate/catalog.
-    !it.isClaimed && it.requiredMinutes > 0 && it.currentMinutes >= it.requiredMinutes &&
+    !it.isClaimed && !claimRequiresAccountLink(it) && it.requiredMinutes > 0 && it.currentMinutes >= it.requiredMinutes &&
         (!it.progressKnown || !it.claimEvidenceKnown || it.claimId.isNullOrBlank())
 }
 
@@ -3438,6 +3464,12 @@ internal object CampaignTemporalPolicy {
                 detail = "${campaign.name}; next eligibility boundary is $nextBoundary.",
             )
 
+            campaign.drops.any { drop -> campaign.awaitsAccountLink(drop) } -> CampaignIdleStatus(
+                task = "Waiting for game account link",
+                activityTitle = "Completed reward awaiting game account link",
+                detail = campaign.name,
+            )
+
             campaign.drops.any { drop -> !drop.isClaimed && (drop.canClaim || drop.hasCompletedProgress) } ->
                 CampaignIdleStatus(
                     task = "Completed drop awaiting claim",
@@ -3541,6 +3573,15 @@ internal object CampaignPrioritySelector {
     ): CampaignCandidateDecision {
         val selectableCampaigns = campaigns.withoutExcludedCampaigns(settings, now)
         orderedDecisions(settings, selectableCampaigns, now).firstOrNull()?.let { return it }
+
+        val waitingForLink = selectableCampaigns.any { campaign ->
+            (settings.allowsCampaign(campaign) || settings.fallbackToOtherGames) &&
+                campaign.drops.any { it.eligibleByFilter && campaign.awaitsAccountLink(it) }
+        }
+        if (waitingForLink) return CampaignCandidateDecision.Idle(
+            task = "Waiting for game account link",
+            detail = "A completed reward can be claimed after Twitch confirms the game account link.",
+        )
 
         if (!settings.hasGamePriority) {
             return CampaignCandidateDecision.Idle(
@@ -4256,11 +4297,11 @@ private class ChannelDiscoveryUnavailableException(
 ) : IllegalStateException(message, cause)
 
 internal object EligibleChannelSelector {
-    fun select(channels: List<Channel>, skippedChannelIds: Set<Long>): Channel? =
-        candidates(channels, skippedChannelIds).firstOrNull()
+    fun select(channels: List<Channel>, skippedChannelIds: Set<Long>, eligibleCampaigns: List<Campaign> = emptyList()): Channel? =
+        candidates(channels, skippedChannelIds, eligibleCampaigns).firstOrNull()
 
-    fun candidates(channels: List<Channel>, skippedChannelIds: Set<Long>): List<Channel> =
-        channels
+    fun candidates(channels: List<Channel>, skippedChannelIds: Set<Long>, eligibleCampaigns: List<Campaign> = emptyList()): List<Channel> {
+        val ranked = channels
             .asSequence()
             .filter { channel ->
                 channel.online &&
@@ -4275,6 +4316,22 @@ internal object EligibleChannelSelector {
                     .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name },
             )
             .toList()
+        if (eligibleCampaigns.isEmpty()) return ranked
+
+        // All watchable drops of a campaign share its channel rules. Only exchange positions
+        // within an identical set, so a follow cannot displace streamer-specific work.
+        val positions = ranked.indices.groupBy { index ->
+            val channel = ranked[index]
+            channel.aclBased to eligibleCampaigns.filter { it.includesStream(channel) }.map { it.id }
+        }
+        val result = ranked.toMutableList()
+        for ((group, indices) in positions) {
+            if (group.second.isEmpty() || indices.size < 2) continue
+            val preferred = indices.map(ranked::get).sortedByDescending { it.followed }
+            indices.forEachIndexed { order, index -> result[index] = preferred[order] }
+        }
+        return result
+    }
 }
 
 internal object ChannelPickerSelection {

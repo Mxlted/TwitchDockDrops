@@ -269,6 +269,20 @@ Within the prioritized-game group, promotion checks only games earlier than the 
 saved order; fallback work still checks every higher fallback group. Promotion results are revalidated
 against the latest settings before they commit.
 
+`settings.preferFollowedChannels` is an optional boolean on `PUT /api/settings`, persisted with a
+default of false. When enabled, each channel search reads up to 100 live follows for the current
+account once and shares that list across its campaign candidates. The server ranks campaigns first.
+Campaign allowlists limit the search to their participants. For directory campaigns, a follow
+must match the streamed category and Twitch's `DropsHighlightService_AvailableDrops` response
+must identify the selected campaign before the stream gains preference. This also admits verified
+follows outside the directory page. Eligibility, account restrictions, and failure cooldowns apply
+before ranking by ACL membership, viewers, and name. Followed streams can exchange positions only
+within the same ACL rank and set of eligible campaigns. All timed drops in a campaign share its
+stream rules. This preserves streamer-specific reward opportunities when campaign windows overlap.
+The optional lookups have a ten-second budget for the follow list and another for each campaign's
+verification, with at most four concurrent channel checks. An unavailable lookup preserves ordinary discovery. The follow
+list stays in the search coroutine and never enters public state or storage.
+
 Special Events (`509663`) and IRL (`509672`) campaigns allow an explicitly listed live participant
 to stream another category. Campaign category IDs remain server-side; names alone never enable this
 exception. Initial ACL discovery, channel-picker discovery, and periodic live rechecks use the same
@@ -374,7 +388,8 @@ Input is at most 256 characters or a bounded coordinate/navigation event; creden
 without trimming, logging, or persistence. Session material is never returned to the viewer.
 
 `snapshot.rewardCampaigns` is a separate, display-only list of reward promotions, with explicit
-`id`, `name`, nullable `brand`, `gameName`, `summary`, `startsAt`, `endsAt`, and `rewardNames` fields.
+`id`, `name`, nullable `brand`, `gameName`, `summary`, `startsAt`, `endsAt`, `rewardNames`, and
+`rewardGroups` fields. Each group exposes only its reward names and nullable integer `timesEarned`.
 `snapshot.rewardCampaignsAvailable` distinguishes a complete empty list from unavailable/partial data.
 The existing `ViewerDropsDashboard` request now sets `fetchRewardCampaigns=true` and reads
 `data.rewardCampaignsAvailableToUser`; the Inventory operation and its claim data remain unchanged.
@@ -383,6 +398,11 @@ from `rewardGroups[].rewards` and the legacy `rewards` array. Dates, rather than
 enum, determine which campaigns are open. Fields were checked against Twitch's public Drops client
 bundle on 2026-09-29; the existing persisted query hash is retained. No private redemption values,
 codes, instructions URLs, or raw upstream objects enter the state document.
+When promotions are listed, one optional `RewardCampaignProgress` read obtains
+`viewerRewardDropCampaignsInProgress[].rewardGroups[].self.grantCount`. The mapper joins counts by
+campaign and group ID. For older listings without group IDs the authenticated group supplies its own
+reward names. A reported zero is valid. Missing, malformed, negative or ambiguous counts stay
+unknown. A count lookup failure leaves the listing and timed Drops usable.
 The guarded runtime inventory path replaces complete lists and merges partial results with prior
 details, marking them unavailable; failures retain prior details with the same stale indication.
 New sessions/reset clear reward data. Reward campaigns never enter `CampaignPrioritySelector`,
@@ -391,15 +411,17 @@ Show/Hide panel, four-row pages, and a fixed HTTPS Twitch campaigns link. The co
 beside the Drop list at viewport widths of 1280px and above and follows it in document order below
 that breakpoint. Reward summaries show two names; Details exposes the full description and reward
 list. Expanded details remain in browser presentation state across panel toggles and state updates.
-Existing Drop filters apply
-only to the Drop list. Watch-time reward automation and authenticated reward verification are outside
-this visibility feature.
+Existing Drop filters apply only to the Drop list. Earning and redeeming Open Reward Campaigns
+remain Twitch actions.
 
 `snapshot.selectionPreview` contains up to five campaign IDs, excluding the current campaign, in
 the order produced by `CampaignPrioritySelector.orderedCandidates`. The same selection stages power
 the miner and this redacted preview, including saved category ranks, exclusions, watch windows, and
 custom fallback order. This does not perform channel lookups or create another scheduler. The browser
-resolves these IDs against the serialized campaigns to render **Up next**.
+resolves these IDs against the serialized campaigns to render **Up next**. Each queued campaign's
+`nextDropId` identifies the same filtered, unlocked drop the miner would watch at that instant.
+The dashboard uses that drop's reward artwork, falling back to campaign art or initials, and shows
+confirmed watch minutes only when `progressKnown` is true.
 
 `GET /api/categories/search?q=...&after=...` performs a read-only public category lookup. It accepts
 one `q` parameter of 2–100 characters and an optional opaque `after` cursor for queries of 4+ characters.
@@ -620,6 +642,14 @@ or `UNKNOWN`; the UI lists values observed in inventory plus saved choices, with
 from names. Any matching benefit selects a drop. Required prerequisites remain eligible even when
 their type is not selected. Explicit name exclusions apply to drop and benefit names and block
 dependent branches. Open Reward Campaigns remain display-only.
+
+An explicit boolean `self.isAccountConnected=false` defers a completed game reward before claim
+intent, retry tracking, or a Twitch mutation. The drop remains visible with `awaitingAccountLink=true`
+and `canClaim=false`. Its dependents stay locked until the prerequisite is claimed. A nonempty drop
+whose benefits are all `BADGE` or `EMOTE` can still be claimed. Missing benefits or mixed game
+rewards require linking when the account is known to be unlinked. A link URL alone supplies no claim
+restriction. Later inventory can report a confirmed link and release the deferral. An intervening
+inventory with missing link evidence retains the earlier restriction within the session.
 
 The dependency evaluator detects missing IDs, duplicate IDs, cycles/excessive depth, impossible
 windows, expired unearned prerequisites, and non-watch rewards. Shared prerequisites remain useful

@@ -34,6 +34,7 @@ data class AppSettings(
     // Kept for compatibility with the optional backend/debug helpers and older tests.
     val pollIntervalSeconds: Int = DefaultWatchIntervalSeconds,
     val monitorInForeground: Boolean = true,
+    val preferFollowedChannels: Boolean = false,
 ) {
     val normalizedBackendUrl: String
         get() = backendUrl.trim().trimEnd('/')

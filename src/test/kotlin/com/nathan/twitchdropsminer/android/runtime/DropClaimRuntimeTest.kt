@@ -3,6 +3,7 @@ package com.nathan.twitchdropsminer.android.runtime
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
 import com.nathan.twitchdropsminer.android.data.model.Channel
+import com.nathan.twitchdropsminer.android.data.model.DropReward
 import com.nathan.twitchdropsminer.android.data.model.StoredTwitchSession
 import com.nathan.twitchdropsminer.android.data.twitch.CurrentDropProgress
 import com.nathan.twitchdropsminer.android.data.twitch.DeviceAuthorization
@@ -27,6 +28,43 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 class DropClaimRuntimeTest {
+    @Test
+    fun `completed game mixed and unclassified drops wait without an attempt until linked`() = runBlocking {
+        val badge = DropReward("Badge", "BADGE")
+        val game = DropReward("Game item", "DIRECT_ENTITLEMENT")
+        for (rewards in listOf(listOf(game), listOf(badge, game), listOf(DropReward("Badge", "UNKNOWN")), emptyList())) {
+            val api = ClaimTwitchApi(ArrayDeque(listOf(Result.success(DropClaimResult(DropClaimOutcome.Claimed)))))
+            val handler = DropClaimHandler(api)
+            val base = completedCampaign(linked = false)
+            val drop = base.drops.single().copy(rewards = rewards)
+            val campaign = base.copy(drops = listOf(drop))
+            assertEquals(emptyList(), campaign.claimableDropsInEarningOrder())
+            repeat(2) { assertEquals(RuntimeClaimOutcome.NotClaimable, handler.claim(session(), campaign, drop).outcome) }
+            assertEquals(0, api.claimCalls)
+            assertNull(handler.nextRetryAt())
+            assertEquals(RuntimeClaimOutcome.Claimed, handler.claim(session(), campaign.copy(linked = true), drop).outcome)
+            assertEquals(1, api.claimCalls)
+        }
+    }
+
+    @Test
+    fun `a link URL without account evidence does not defer a claim`() {
+        val campaign = completedCampaign(linked = false).copy(linkStatusKnown = false)
+        val drop = campaign.drops.single().copy(rewards = emptyList())
+        assertEquals(false, campaign.awaitsAccountLink(drop))
+        assertEquals(true, DropClaimResolver.prepare(session(), campaign, drop) is DropClaimPreparation.Ready)
+    }
+
+    @Test
+    fun `retained TV minutes do not trigger fast claim polling for a known unlinked game reward`() {
+        val base = completedCampaign(linked = false)
+        val historical = base.drops.single().copy(progressKnown = false, canClaim = false,
+            claimId = null, claimEvidenceKnown = false, rewards = listOf(DropReward("Skin", "DIRECT_ENTITLEMENT")))
+        val campaign = base.copy(publicCatalog = true, drops = listOf(historical))
+        assertEquals(false, campaign.awaitingTvClaimEvidence())
+        assertEquals(true, campaign.copy(linked = true).awaitingTvClaimEvidence())
+    }
+
     @Test
     fun `transient unlinked network failure retries and then succeeds`() = runBlocking {
         var now = Instant.parse("2026-08-12T12:00:00Z")
@@ -143,7 +181,7 @@ class DropClaimRuntimeTest {
                 progress = 1f,
                 isClaimed = false,
                 canClaim = true,
-                rewards = emptyList(),
+                rewards = listOf(DropReward("Chat badge", "BADGE"), DropReward("Chat emote", "EMOTE")),
                 claimId = "claim-id",
             ),
         ),
@@ -181,7 +219,7 @@ private class ClaimTwitchApi(
     override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = unused()
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken = unused()
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = unused()
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> = unused()
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = unused()
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
     override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel): Boolean = unused()
     override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? = unused()

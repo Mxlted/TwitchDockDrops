@@ -17,6 +17,23 @@ import okhttp3.mockwebserver.MockWebServer
 
 class TwitchCampaignMapperTest {
     @Test
+    fun `only typed link and minute evidence is displayed as confirmed`() {
+        fun campaign(self: String, progress: String) = TwitchCampaignMapper.mapCampaign(parse("""{
+            "id":"one","game":{"displayName":"Game"},"accountLinkURL":"https://example.test/link","self":$self,
+            "timeBasedDrops":[{"id":"drop","requiredMinutesWatched":60,"self":$progress}]
+        }"""), emptyMap()).campaign!!
+        for (self in listOf("{}", """{"isAccountConnected":null}""", """{"isAccountConnected":"false"}""")) {
+            val unknown = campaign(self, "{}")
+            assertEquals(false, unknown.linkStatusKnown)
+            assertEquals(false, unknown.drops.single().progressKnown)
+        }
+        val unlinked = campaign("""{"isAccountConnected":false}""", """{"currentMinutesWatched":0}""")
+        assertTrue(unlinked.linkStatusKnown)
+        assertEquals(false, unlinked.linked)
+        assertTrue(unlinked.drops.single().progressKnown)
+    }
+
+    @Test
     fun `malformed campaign and drop records produce bounded diagnostics`() {
         val malformedCampaign = parse("""{"name":"No id","game":{"displayName":"Game"}}""")
         val failed = TwitchCampaignMapper.mapCampaign(malformedCampaign, emptyMap())

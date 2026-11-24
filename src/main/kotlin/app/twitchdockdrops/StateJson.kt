@@ -53,7 +53,7 @@ class StateJson(
                     put("uptimeSeconds", Duration.between(startedAt, now).seconds.coerceAtLeast(0))
                 }
                 put("settings", settings.toJson())
-                put("snapshot", snapshot.toJson(settings))
+                put("snapshot", snapshot.toJson(settings, now))
                 put("logs", logs.tailToJsonArray(250, LocalLogEntry::toJson))
             },
         )
@@ -64,6 +64,7 @@ private fun AppSettings.toJson(): JsonObject = buildJsonObject {
     put("watchIntervalSeconds", watchIntervalSeconds)
     put("inventoryRefreshMinutes", inventoryRefreshMinutes)
     put("fallbackToOtherGames", fallbackToOtherGames)
+    put("preferFollowedChannels", preferFollowedChannels)
     put("debugLogging", debugLogging)
     put("allowedRewardTypes", allowedRewardTypes.sorted().toJsonArray { buildStringJson(it) })
     put("excludedRewardNames", excludedRewardNames.toJsonArray { buildStringJson(it) })
@@ -81,13 +82,16 @@ private fun AppSettings.toJson(): JsonObject = buildJsonObject {
     )
 }
 
-private fun RuntimeSnapshot.toJson(settings: AppSettings): JsonObject = buildJsonObject {
+private fun RuntimeSnapshot.toJson(settings: AppSettings, now: Instant): JsonObject = buildJsonObject {
     put("phase", phase.name.lowercase())
     put("currentTask", SafeText.diagnostic(currentTask))
     put("progressSummary", SafeText.diagnostic(progressSummary))
     putInstant("lastUpdate", lastUpdate)
     put("account", account.toJson())
-    put("campaigns", campaigns.toJsonArray { it.toJson(settings) })
+    val queue = CampaignPrioritySelector.orderedCandidates(settings, campaigns, now)
+        .filter { it.id != activeCampaign?.id }.take(5)
+    val nextDrops = queue.associate { it.id to it.watchableDrop(now = now)?.id }
+    put("campaigns", campaigns.toJsonArray { it.toJson(settings, now, nextDrops[it.id]) })
     put("rewardCampaignsAvailable", rewardCampaignsAvailable)
     put("rewardCampaignsStatus", rewardCampaignsStatus)
     put("inventorySource", inventorySource)
@@ -106,17 +110,18 @@ private fun RuntimeSnapshot.toJson(settings: AppSettings): JsonObject = buildJso
             putInstant("startsAt", campaign.startsAt)
             putInstant("endsAt", campaign.endsAt)
             put("rewardNames", campaign.rewardNames.toJsonArray { buildStringJson(it) })
+            put("rewardGroups", campaign.rewardGroups.toJsonArray { group -> buildJsonObject {
+                put("rewardNames", group.rewardNames.toJsonArray { buildStringJson(it) })
+                put("timesEarned", group.timesEarned)
+            } })
         }
     })
-    put("selectionPreview", CampaignPrioritySelector.orderedCandidates(settings, campaigns)
-        .filter { it.id != activeCampaign?.id }
-        .take(5)
-        .toJsonArray { buildStringJson(it.id) })
+    put("selectionPreview", queue.toJsonArray { buildStringJson(it.id) })
     put("channels", channels.toJsonArray(Channel::toJson))
     put("activity", activity.tailToJsonArray(100, RuntimeActivity::toJson))
     put("currentChannel", currentChannel?.toJson() ?: JsonNull)
-    put("activeCampaign", activeCampaign?.toJson(settings) ?: JsonNull)
-    put("activeDrop", activeDrop?.toJson() ?: JsonNull)
+    put("activeCampaign", activeCampaign?.toJson(settings, now) ?: JsonNull)
+    put("activeDrop", activeDrop?.let { it.toJson(activeCampaign?.awaitsAccountLink(it) == true) } ?: JsonNull)
     put("dropsClaimedThisSession", dropsClaimedThisSession)
     put("miningActive", miningActive)
     put("channelSearchInProgress", channelSearchInProgress)
@@ -150,7 +155,7 @@ private fun LoginSession.toJson(): JsonObject = buildJsonObject {
     put("actionRequired", isActionRequired)
 }
 
-private fun Campaign.toJson(settings: AppSettings): JsonObject = buildJsonObject {
+private fun Campaign.toJson(settings: AppSettings, now: Instant, nextDropId: String? = null): JsonObject = buildJsonObject {
     put("id", id)
     put("name", name)
     put("gameName", gameName)
@@ -174,10 +179,11 @@ private fun Campaign.toJson(settings: AppSettings): JsonObject = buildJsonObject
     put("excluded", settings.isCampaignExcluded(this@toJson))
     put("priorityIndex", settings.gamePriorityIndex(gameName) ?: -1)
     put("earnable", canEarnLocally)
-    put("drops", withRewardEligibility(settings).drops.toJsonArray(CampaignDrop::toJson))
+    putNullable("nextDropId", nextDropId)
+    put("drops", withRewardEligibility(settings, now).drops.toJsonArray { it.toJson(awaitsAccountLink(it)) })
 }
 
-private fun CampaignDrop.toJson(): JsonObject = buildJsonObject {
+private fun CampaignDrop.toJson(awaitingAccountLink: Boolean): JsonObject = buildJsonObject {
     put("id", id)
     put("name", name)
     put("currentMinutes", currentMinutes)
@@ -186,7 +192,8 @@ private fun CampaignDrop.toJson(): JsonObject = buildJsonObject {
     put("remainingMinutes", remainingMinutes)
     put("progress", progressFraction.toDouble())
     put("claimed", isClaimed)
-    put("canClaim", canClaim)
+    put("canClaim", canClaim && !awaitingAccountLink)
+    put("awaitingAccountLink", awaitingAccountLink)
     putNullable("blockedReason", blockedReason)
     put("eligibleByFilter", eligibleByFilter)
     put("preconditionDropIds", preconditionDropIds.toJsonArray { buildStringJson(it) })

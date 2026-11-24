@@ -340,6 +340,55 @@ test('queue uses only the server selection preview in its supplied order', () =>
   assert.match(c.renderQueue(data.snapshot), /Nothing queued/);
 });
 
+test('queue uses the selected drop and wanted reward art with confirmed or unknown minutes', () => {
+  const c = client();
+  const data = c.previewState();
+  const campaign = data.snapshot.campaigns[1];
+  data.snapshot.selectionPreview = [campaign.id];
+  const drop = campaign.drops[1];
+  campaign.nextDropId = drop.id;
+  campaign.gameBoxArtUrl = 'https://example.test/game.png';
+  drop.currentMinutes = 13;
+  drop.rewards = [
+    {name: 'Skin', type: 'DIRECT_ENTITLEMENT', imageUrl: 'https://example.test/skin.png'},
+    {name: '<Chat badge>', type: 'BADGE', imageUrl: 'https://example.test/badge.png'},
+  ];
+  let html = c.renderQueue(data.snapshot, ['BADGE']);
+  assert.match(html, /&lt;Chat badge&gt;/);
+  assert.match(html, /src="https:\/\/example.test\/badge.png"/);
+  assert.match(html, /13 of 60 min/);
+  assert.match(html, /<progress[^>]+max="60" value="13"/);
+  assert.doesNotMatch(html, /skin\.png|game\.png/);
+  drop.progressKnown = false;
+  drop.rewards[1].imageUrl = 'javascript:alert(1)';
+  html = c.renderQueue(data.snapshot, ['BADGE']);
+  assert.match(html, /Progress unknown · 60 min target/);
+  assert.match(html, /game\.png/);
+  assert.doesNotMatch(html, /javascript:|<progress|13 of/);
+});
+
+test('campaigns distinguish a deferred claim and show repeat counts by reward group', () => {
+  const c = client();
+  const data = c.previewState();
+  const campaign = data.snapshot.campaigns[0];
+  campaign.drops[0].awaitingAccountLink = true;
+  c.ui.expandedCampaigns.add(campaign.id);
+  const reward = data.snapshot.rewardCampaigns[0];
+  assert.match(c.renderCampaigns(data), /Waiting for account link/);
+  assert.match(c.renderCampaigns(data), /Times earned · 2/);
+  reward.rewardGroups = [
+    {rewardNames: ['<Badge>'], timesEarned: 0},
+    {rewardNames: ['Emote'], timesEarned: 4},
+    {rewardNames: ['Skin'], timesEarned: null},
+  ];
+  c.ui.expandedRewards.add(reward.id);
+  const html = c.renderCampaigns(data);
+  assert.match(html, /&lt;Badge&gt; · 0/);
+  assert.match(html, /Emote · 4/);
+  assert.match(html, /Skin · Unavailable/);
+  assert.match(c.renderSettings(data), /aria-checked="false" aria-label="Prefer channels I follow"/);
+});
+
 test('open rewards are visible, escaped, collapsible and never shown as mining controls', () => {
   const c = client();
   const data = c.previewState();

@@ -324,7 +324,7 @@ function renderOverview(data) {
           <div><h2>Up next</h2><p>Eligible work in your saved order. The miner checks live channels before switching.</p></div>
           <button class="tiny-button" data-view="campaigns" type="button">Manage campaigns</button>
         </div>
-        ${renderQueue(snapshot)}
+        ${renderQueue(snapshot, data.settings.allowedRewardTypes)}
       </section>
     </div>`;
 }
@@ -569,7 +569,7 @@ function renderEmptyWatch(snapshot) {
     </div>`;
 }
 
-function renderQueue(snapshot) {
+function renderQueue(snapshot, allowedTypes = []) {
   const byId = new Map(snapshot.campaigns.map((campaign) => [campaign.id, campaign]));
   const queue = (snapshot.selectionPreview || []).map((id) => byId.get(id)).filter(Boolean);
   if (!queue.length) {
@@ -577,20 +577,30 @@ function renderQueue(snapshot) {
   }
   return `
     <ol class="queue-list">
-      ${queue.map((campaign, index) => `
+      ${queue.map((campaign, index) => {
+        const drop = campaign.drops.find((item) => item.id === campaign.nextDropId);
+        const rewards = drop?.rewards || [];
+        const wanted = rewards.filter((reward) => !allowedTypes.length || allowedTypes.includes((reward.type || "UNKNOWN").trim().toUpperCase()));
+        const choices = wanted.length ? wanted : rewards;
+        const reward = choices.find((item) => safeUrl(item.imageUrl)) || choices[0];
+        const known = drop && drop.progressKnown !== false && Number.isSafeInteger(drop.currentMinutes) && drop.currentMinutes >= 0;
+        return `
         <li class="queue-item">
           <span class="queue-index" aria-hidden="true">${index + 1}</span>
-          ${renderArt(campaign)}
+          ${renderArt(campaign, reward?.imageUrl)}
           <div class="queue-copy">
-            <strong>${esc(campaign.gameName)}</strong>
+            <strong>${esc(reward?.name || drop?.name || campaign.gameName)}</strong>
+            ${drop ? `<span>${esc(campaign.gameName)}${reward?.name && reward.name !== drop.name ? ` · ${esc(drop.name)}` : ""}</span>` : ""}
             ${renderCampaignLink(campaign)}
-            <span>${campaign.claimedDrops}/${campaign.totalDrops} claimed · ${campaign.drops.some((drop) => drop.progressKnown === false) ? "Progress unknown" : `${campaign.remainingMinutes}m left`}</span>
+            ${drop ? `<span>${known ? `${esc(drop.currentMinutes)} of ${esc(drop.requiredMinutes)} min` : `Progress unknown · ${esc(drop.requiredMinutes)} min target`}</span>` : ""}
+            ${known ? `<progress class="progress-track" max="${attr(drop.requiredMinutes)}" value="${attr(drop.currentMinutes)}" aria-label="Confirmed watch minutes for ${attr(drop.name)}"></progress>` : ""}
           </div>
           <div class="campaign-tags">
             ${campaign.priorityIndex >= 0 ? `<span class="priority-chip">Priority ${campaign.priorityIndex + 1}</span>` : '<span class="soft-chip">Auto Mode</span>'}
             ${renderCampaignStatusChip(campaign)}
           </div>
-        </li>`).join("")}
+        </li>`;
+      }).join("")}
     </ol>`;
 }
 
@@ -750,14 +760,22 @@ function renderRewardRow(campaign) {
   const expanded = ui.expandedRewards.has(campaign.id);
   const detailsId = `reward-details-${cssId(campaign.id)}`;
   const names = campaign.rewardNames;
+  const groups = campaign.rewardGroups || [];
+  const earned = (group) => Number.isSafeInteger(group?.timesEarned) && group.timesEarned >= 0 ? group.timesEarned : "Unavailable";
+  const singleGroup = groups.length === 1 ? groups[0] : null;
+  const groupLabel = singleGroup && names.some((name) => !singleGroup.rewardNames.includes(name))
+    ? singleGroup.rewardNames.join(", ") : "";
   return `<article class="reward-row">
     <h3>${esc(campaign.name)}</h3>
     <p class="reward-context">${esc([campaign.brand, campaign.gameName || "Across Twitch"].filter(Boolean).join(" · "))}</p>
     <p class="reward-preview">${names.length ? `${esc(names.slice(0, 2).join(", "))}${names.length > 2 ? ` · +${names.length - 2} more` : ""}` : "Reward details on Twitch"}</p>
+    ${groups.length <= 1 ? `<p class="reward-context">Times earned · ${earned(singleGroup)}${groupLabel ? ` · ${esc(groupLabel)}` : ""}</p>` : ""}
     <div class="reward-row-footer"><span>Ends ${esc(formatRelative(campaign.endsAt))}</span><button class="text-button" type="button" data-action="toggle-reward-details" data-id="${attr(campaign.id)}" aria-label="${expanded ? "Hide" : "Show"} details for ${attr(campaign.name)}" aria-expanded="${expanded}" aria-controls="${detailsId}">${expanded ? "Less" : "Details"} <span aria-hidden="true">${expanded ? "▴" : "▾"}</span></button></div>
     <div class="reward-details" id="${detailsId}" ${expanded ? "" : "hidden"}>
       ${campaign.summary ? `<p>${esc(campaign.summary)}</p>` : ""}
       ${names.length ? `<p><strong>Rewards:</strong> ${esc(names.join(", "))}</p>` : ""}
+      ${groups.length > 1 ? `<strong>Times earned</strong><ul>${groups.map((group, index) =>
+        `<li>${esc(group.rewardNames.join(", ") || `Reward group ${index + 1}`)} · ${earned(group)}</li>`).join("")}</ul>` : ""}
       <p class="reward-context">Check Twitch for full requirements and eligibility.</p>
     </div>
   </article>`;
@@ -788,7 +806,7 @@ function renderCampaignRow(campaign) {
       : campaign.expired && campaign.endsAt
         ? `Ended ${formatDateTime(campaign.endsAt)}`
         : "";
-  const linkUrl = (campaign.linkStatusKnown || campaign.publicCatalog) && !campaign.linked ? safeUrl(campaign.linkUrl) : null;
+  const linkUrl = !campaign.linked ? safeUrl(campaign.linkUrl) : null;
   const detailsId = `drops-${cssId(campaign.id)}`;
   return `
     <article class="campaign-row ${campaign.excluded ? "is-excluded" : ""}">
@@ -822,7 +840,12 @@ function renderDropList(campaign, id) {
   return `
     <ul class="drop-list" id="${attr(id)}">
       ${campaign.drops.map((drop) => {
-        const state = drop.progressKnown === false ? ["is-waiting", "Progress unknown"] : drop.blockedReason && !drop.claimed ? ["is-waiting", "Blocked"] : drop.claimed ? ["is-claimed", "Claimed"] : drop.canClaim ? ["is-ready", "Ready to claim"] : drop.currentMinutes > 0 ? ["is-progress", "In progress"] : ["is-waiting", "Not started"];
+        const state = drop.awaitingAccountLink ? ["is-waiting", "Waiting for account link"]
+          : drop.progressKnown === false ? ["is-waiting", "Progress unknown"]
+          : drop.blockedReason && !drop.claimed ? ["is-waiting", "Blocked"]
+          : drop.claimed ? ["is-claimed", "Claimed"]
+          : drop.canClaim ? ["is-ready", "Ready to claim"]
+          : drop.currentMinutes > 0 ? ["is-progress", "In progress"] : ["is-waiting", "Not started"];
         const rewards = drop.rewards.map((reward) => reward.name).filter(Boolean);
         return `
           <li class="drop-item">
@@ -913,6 +936,7 @@ function renderSettings(data) {
             ${renderRange("Progress check", "How often the runtime checks Twitch-reported Drop progress.", "watchIntervalSeconds", settings.watchIntervalSeconds, 20, 300, 1, "seconds")}
             ${renderRange("Inventory refresh", "How often campaigns and Twitch-reported progress are reloaded.", "inventoryRefreshMinutes", settings.inventoryRefreshMinutes, 15, 180, 1, "minutes")}
             ${renderToggle("Fallback to other games", "Use the ordered Auto Mode groups when preferred work is unavailable.", "fallbackToOtherGames", settings.fallbackToOtherGames)}
+            ${renderToggle("Prefer channels I follow", "Choose a followed live channel when the available rewards match.", "preferFollowedChannels", settings.preferFollowedChannels === true)}
             ${renderToggle("Verbose local logs", "Record additional diagnostics for long-running troubleshooting.", "debugLogging", settings.debugLogging)}
           </div>
         </section>
@@ -1023,8 +1047,8 @@ function renderStat(label, value, note, tint, icon) {
   return `<article class="soft-card stat-card ${tintClass}"><div class="stat-label"><span>${esc(label)}</span><span class="stat-icon">${icon}</span></div><div class="stat-value">${esc(value)}</div><p class="stat-note">${esc(note)}</p></article>`;
 }
 
-function renderArt(campaign) {
-  const imageUrl = safeUrl(campaign.gameBoxArtUrl);
+function renderArt(campaign, rewardImage) {
+  const imageUrl = safeUrl(rewardImage) || safeUrl(campaign.gameBoxArtUrl);
   const initials = (campaign.gameName || "?").split(/\s+/).slice(0, 2).map((word) => word[0]).join("").toUpperCase();
   return `<div class="game-art">${imageUrl ? `<img src="${attr(imageUrl)}" alt="" loading="lazy">` : esc(initials)}</div>`;
 }
@@ -1361,6 +1385,7 @@ function previewState() {
     selected: overrides.priorityIndex >= 0,
     excluded: false,
     priorityIndex: overrides.priorityIndex,
+    nextDropId: `${overrides.id}-1`,
     earnable: true,
     drops: [
       { id: `${overrides.id}-1`, name: overrides.drop, currentMinutes: overrides.minutes, requiredMinutes: 120, remainingMinutes: 120 - overrides.minutes, progress: overrides.minutes / 120, claimed: false, canClaim: false, completed: false, startsAt: null, endsAt: null, rewards: [{ name: overrides.reward, type: "In-game", imageUrl: null }] },
@@ -1379,6 +1404,7 @@ function previewState() {
       watchIntervalSeconds: 59,
       inventoryRefreshMinutes: 60,
       fallbackToOtherGames: true,
+      preferFollowedChannels: false,
       debugLogging: false,
       selectedGamePriority: ["No Man's Sky", "Warframe"],
       excludedCampaignIds: [],
@@ -1481,6 +1507,7 @@ function previewState() {
     id: "preview-reward", name: "Community Celebration", brand: "Twitch", gameName: null,
     summary: "Watch participating channels during the event to unlock a celebration reward. Check Twitch for the full requirements.",
     startsAt: iso(-60), endsAt: iso(1440), rewardNames: ["Celebration Chat Badge", "Community Emote"],
+    rewardGroups: [{ rewardNames: ["Celebration Chat Badge", "Community Emote"], timesEarned: 2 }],
   }] : [];
   if (variant !== "active") {
     preview.snapshot.dropsClaimedThisSession = 0;

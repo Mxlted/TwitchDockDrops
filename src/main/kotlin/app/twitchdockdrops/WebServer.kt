@@ -337,6 +337,7 @@ class WebServer(
                     "watchIntervalSeconds",
                     "inventoryRefreshMinutes",
                     "fallbackToOtherGames",
+                    "preferFollowedChannels",
                     "debugLogging",
                     "allowedRewardTypes",
                     "excludedRewardNames",
@@ -350,6 +351,8 @@ class WebServer(
                             ?: current.inventoryRefreshMinutes,
                         fallbackToOtherGames = body.optionalBoolean("fallbackToOtherGames")
                             ?: current.fallbackToOtherGames,
+                        preferFollowedChannels = body.optionalBoolean("preferFollowedChannels")
+                            ?: current.preferFollowedChannels,
                         allowedRewardTypes = body.optionalFilterList("allowedRewardTypes", 80)?.toSet() ?: current.allowedRewardTypes,
                         excludedRewardNames = body.optionalFilterList("excludedRewardNames", 200) ?: current.excludedRewardNames,
                         debugLogging = body.optionalBoolean("debugLogging") ?: current.debugLogging,

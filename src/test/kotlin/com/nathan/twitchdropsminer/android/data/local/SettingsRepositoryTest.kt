@@ -35,10 +35,12 @@ class SettingsRepositoryTest {
         val repository = SettingsRepository(directory)
 
         assertTrue(repository.settings.value.fallbackToOtherGames)
-        repository.update { it.copy(fallbackToOtherGames = false) }
+        assertFalse(repository.settings.value.preferFollowedChannels)
+        repository.update { it.copy(fallbackToOtherGames = false, preferFollowedChannels = true) }
         repository.resetSettings()
 
         assertTrue(repository.settings.value.fallbackToOtherGames)
+        assertFalse(repository.settings.value.preferFollowedChannels)
     }
 
     @Test
@@ -49,6 +51,7 @@ class SettingsRepositoryTest {
         )
 
         assertTrue(SettingsRepository(directory).settings.value.fallbackToOtherGames)
+        assertFalse(SettingsRepository(directory).settings.value.preferFollowedChannels)
     }
 
     @Test

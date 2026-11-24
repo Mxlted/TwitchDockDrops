@@ -259,6 +259,7 @@ private class RecordingTwitchApi(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> = unused()
 
     override suspend fun fetchChannel(

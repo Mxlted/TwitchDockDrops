@@ -6,7 +6,9 @@ import com.nathan.twitchdropsminer.android.data.local.SettingsRepository
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
 import com.nathan.twitchdropsminer.android.data.model.Channel
+import com.nathan.twitchdropsminer.android.data.model.DropReward
 import com.nathan.twitchdropsminer.android.data.model.LoginState
+import com.nathan.twitchdropsminer.android.data.model.RuntimePhase
 import com.nathan.twitchdropsminer.android.data.model.StoredTwitchSession
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
 import com.nathan.twitchdropsminer.android.data.model.BrowserLeaseUnavailableException
@@ -63,7 +65,7 @@ class LocalMinerRuntimeExecutionTest {
             override val watchPollIntervalSeconds: Long = 10
             override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(watchCampaign("race", "Status Game")))
-            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun pollWatchStream(session: StoredTwitchSession, channel: Channel, isCurrent: () -> Boolean): Boolean {
                 if (watches.incrementAndGet() == 1) {
                     entered.complete(Unit)
@@ -104,7 +106,7 @@ class LocalMinerRuntimeExecutionTest {
             override val watchPollIntervalSeconds: Long = 10
             override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(watchCampaign("cadence", "Status Game")))
-            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun pollWatchStream(session: StoredTwitchSession, channel: Channel, isCurrent: () -> Boolean): Boolean {
                 assertTrue(isCurrent())
                 watches.add(clock.get())
@@ -172,7 +174,7 @@ class LocalMinerRuntimeExecutionTest {
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(known))
-            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
             override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress {
                 if (calls.incrementAndGet() <= 3) throw TwitchApiException(TwitchApiErrorType.Network, "Progress service unavailable")
@@ -205,7 +207,7 @@ class LocalMinerRuntimeExecutionTest {
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(known))
-            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) =
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) =
                 listOf(testChannel(7, "first", "one", 20), testChannel(8, "second", "two", 10))
             override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
             override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? {
@@ -234,7 +236,7 @@ class LocalMinerRuntimeExecutionTest {
             val api = object : TwitchApi by AuthenticationTwitchApi() {
                 override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
                 override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(known))
-                override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+                override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
                 override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
                 override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? { calls.incrementAndGet(); return observation }
                 override suspend fun claimDrop(session: StoredTwitchSession, dropInstanceId: String): DropClaimResult { claims.incrementAndGet(); error("Unexpected claim") }
@@ -264,7 +266,7 @@ class LocalMinerRuntimeExecutionTest {
             val api = object : TwitchApi by AuthenticationTwitchApi() {
                 override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
                 override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(campaign))
-                override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+                override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
                 override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
                 override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress {
                     entered.complete(Unit)
@@ -523,7 +525,7 @@ class LocalMinerRuntimeExecutionTest {
             override val watchPollIntervalSeconds = 10L
             override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken(session.userId, proof.headers.getValue("client-id"))
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(watchCampaign("race", "Status Game")))
-            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = listOf(testChannel(7, "stream", "broadcast", 20))
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun pollWatchStream(session: StoredTwitchSession, channel: Channel, isCurrent: () -> Boolean): Boolean {
                 watching.complete(Unit)
                 try { kotlinx.coroutines.awaitCancellation() } finally { cancelled.complete(Unit) }
@@ -1341,6 +1343,105 @@ class LocalMinerRuntimeExecutionTest {
     }
 
     @Test
+    fun `inventory defers the claim across missing link evidence then claims once after linking`() = runBlocking {
+        val store = sessionStore().also { it.saveTwitchSession(storedSession()) }
+        val linked = AtomicReference<Boolean?>(false)
+        val claims = CopyOnWriteArrayList<String>()
+        val campaign = watchCampaign("unlinked", "Game")
+        val drop = campaign.drops.single().copy(currentMinutes = 60, canClaim = true,
+            claimId = "instance", claimEvidenceKnown = true, rewards = listOf(DropReward("Skin", "DIRECT_ENTITLEMENT")))
+        val dependent = drop.copy(id = "dependent", currentMinutes = 0, canClaim = false, preconditionDropIds = listOf(drop.id))
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
+                val evidence = linked.get()
+                val updated = campaign.copy(linked = evidence == true, linkStatusKnown = evidence != null, drops = listOf(drop, dependent))
+                return CampaignInventory(listOf(updated))
+            }
+            override suspend fun claimDrop(session: StoredTwitchSession, dropInstanceId: String): DropClaimResult {
+                claims += dropInstanceId
+                return DropClaimResult(DropClaimOutcome.Claimed)
+            }
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = emptyList<Channel>()
+        }
+        val runtime = runtime(store, api)
+        try {
+            runtime.bootstrap()
+            runtime.startMining()
+            withTimeout(3_000) {
+                runtime.snapshot.first { it.miningActive && it.currentTask == "Waiting for game account link" }
+            }
+            assertTrue(claims.isEmpty())
+            linked.set(null)
+            runtime.refreshInventory()
+            val partial = withTimeout(3_000) { runtime.snapshot.first { it.campaigns.singleOrNull()?.previouslyUnlinked == true } }
+            assertNull(partial.campaigns.single().watchableDrop())
+            assertTrue(claims.isEmpty())
+            assertFalse(runtime.claimHistoryJson().contains(drop.id))
+            linked.set(true)
+            runtime.refreshInventory()
+            withTimeout(3_000) { runtime.snapshot.first { it.dropsClaimedThisSession == 1 } }
+            assertEquals(listOf("instance"), claims)
+            assertTrue(runtime.claimHistoryJson().contains("confirmed"))
+        } finally {
+            runtime.stopMiningAndJoin()
+        }
+    }
+
+    @Test
+    fun `follow preference only breaks channel ties within the highest priority campaign`() = runBlocking {
+        val store = sessionStore().also { it.saveTwitchSession(storedSession()) }
+        val settings = SettingsRepository(directory)
+        val calls = AtomicInteger()
+        val regular = testChannel(1, "regular", "a", 900)
+        val followed = testChannel(2, "followed", "b", 1).copy(followed = true)
+        val otherGame = testChannel(3, "other", "c", 2000).copy(followed = true)
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession) =
+                CampaignInventory(listOf(watchCampaign("second", "Other"), watchCampaign("first", "Status Game")))
+            override suspend fun fetchLiveFollowedChannels(session: StoredTwitchSession): List<Channel> {
+                calls.incrementAndGet()
+                return listOf(followed, otherGame)
+            }
+            override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> =
+                if (campaign.id == "first") listOf(regular) + followedChannels.filter { it.id == followed.id } else listOf(otherGame)
+            override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
+            override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long) = CurrentDropProgress("first-drop", 1, channelId)
+        }
+        val runtime = runtime(store, api, settings)
+        try {
+            for (enabled in listOf(false, true)) {
+                settings.update { it.copy(selectedGamePriority = listOf("Status Game", "Other"), preferFollowedChannels = enabled) }
+                runtime.startMining()
+                val selected = withTimeout(3_000) { runtime.snapshot.first { it.phase == RuntimePhase.Watching && it.currentChannel != null } }
+                assertEquals("first", selected.activeCampaign?.id)
+                assertEquals(if (enabled) followed.id else regular.id, selected.currentChannel?.id)
+                assertEquals(if (enabled) 1 else 0, calls.get())
+                runtime.stopMiningAndJoin()
+            }
+            val acl = regular.copy(aclBased = true)
+            assertEquals(acl, EligibleChannelSelector.select(listOf(followed, acl), emptySet()))
+            assertEquals(regular, EligibleChannelSelector.select(listOf(followed, regular), setOf(followed.id)))
+        } finally {
+            runtime.stopMiningAndJoin(shutdown = true)
+        }
+    }
+
+    @Test
+    fun `a follow can move only between streams offering the same set of rewards`() {
+        val first = testChannel(1, "first", "a", 100)
+        val second = testChannel(2, "second", "b", 80)
+        val follow = testChannel(3, "follow", "c", 1).copy(followed = true)
+        val regular = watchCampaign("common", "Status Game")
+        val exclusive = watchCampaign("exclusive", "Status Game").copy(allowedChannels = listOf(first))
+        val other = watchCampaign("other", "Status Game").copy(allowedChannels = listOf(second, follow))
+        val streams = listOf(first, second, follow)
+        assertEquals(listOf(first, follow, second),
+            EligibleChannelSelector.candidates(streams, emptySet(), listOf(regular, exclusive, other)))
+        assertEquals(listOf(follow, first, second),
+            EligibleChannelSelector.candidates(streams, emptySet(), listOf(regular)))
+    }
+
+    @Test
     fun `ambiguous claim watches other work and retries only after fresh unclaimed evidence`() = runBlocking {
         val store = sessionStore().also { it.saveTwitchSession(storedSession()) }
         val api = ClaimRetryRuntimeTwitchApi()
@@ -1629,6 +1730,7 @@ private class CandidateFailureTwitchApi(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> {
         channelAttempts += campaign.id
         if (campaign.id == "first") {
@@ -1683,7 +1785,7 @@ private class PartialInventoryTwitchApi(
     override suspend fun requestDeviceCode(deviceId: String): DeviceAuthorization = unused()
     override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = unused()
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken = unused()
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> = unused()
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = unused()
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
     override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel): Boolean = unused()
     override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? = unused()
@@ -1710,6 +1812,7 @@ private class UnknownDropTwitchApi(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> = listOf(
         Channel(
             id = 42,
@@ -1778,6 +1881,7 @@ private class ExecutionTwitchApi(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> = emptyList()
     override suspend fun fetchChannel(
         session: StoredTwitchSession,
@@ -1812,7 +1916,7 @@ private class RevalidationTwitchApi(
         return emptyList()
     }
 
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> = emptyList()
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = emptyList()
     override suspend fun requestDeviceCode(deviceId: String): DeviceAuthorization = unused()
     override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = unused()
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
@@ -1840,6 +1944,7 @@ private class ChannelStatusTwitchApi(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> = channels
 
     override suspend fun fetchChannel(
@@ -1917,7 +2022,7 @@ private class AuthenticationTwitchApi(
         ValidatedToken(session.userId, session.capabilities.oauthClientId)
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = unused()
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> = unused()
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = unused()
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
     override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel): Boolean = unused()
     override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? = unused()
@@ -1942,6 +2047,7 @@ private class PromotionTwitchApi : TwitchApi {
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> = when (campaign.id) {
         "first" -> if (firstGameLive.get()) listOf(channel(1, "one", "first")) else emptyList()
         "second" -> listOf(channel(2, "two", "second"))
@@ -2023,7 +2129,7 @@ private class ClaimRetryRuntimeTwitchApi(
                     progress = 1f,
                     isClaimed = false,
                     canClaim = true,
-                    rewards = emptyList(),
+                    rewards = listOf(DropReward("Chat emote", "EMOTE")),
                     claimId = "claim-id",
                     claimEvidenceKnown = true,
                 ),
@@ -2068,7 +2174,7 @@ private class ClaimRetryRuntimeTwitchApi(
         return DropClaimResult(DropClaimOutcome.Claimed)
     }
 
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> =
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> =
         if (campaign.id == "watch-campaign") {
             listOf(
                 Channel(

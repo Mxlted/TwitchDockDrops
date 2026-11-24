@@ -1245,9 +1245,18 @@ h1, h2, h3, h4 {
 
 .queue-item .game-art {
   width: 40px;
-  height: 52px;
-  border-radius: 6px;
+  height: 40px;
+  border-radius: 8px;
   font-size: 13px;
+}
+
+.queue-item .game-art img {
+  object-fit: contain;
+}
+
+.queue-copy .progress-track {
+  max-width: 14rem;
+  margin-top: 4px;
 }
 
 .queue-copy {

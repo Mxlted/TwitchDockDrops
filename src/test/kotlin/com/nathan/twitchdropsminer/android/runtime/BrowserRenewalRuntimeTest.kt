@@ -477,7 +477,7 @@ private class RenewalFixtureApi : TwitchApi {
     override suspend fun validateBrowserContext(context: BrowserSessionContext) = StoredTwitchSession(
         context.accessToken, "12345", context.deviceId, Instant.now(), context, username = "fixture_account")
     override suspend fun fetchCampaigns(session: StoredTwitchSession) = emptyList<Campaign>()
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int) = emptyList<Channel>()
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = emptyList<Channel>()
     override suspend fun requestDeviceCode(deviceId: String): DeviceAuthorization = error("Unexpected fixture call")
     override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = error("Unexpected fixture call")
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = error("Unexpected fixture call")

@@ -79,6 +79,30 @@ class TwitchSpecialCampaignTest {
 
     private val session = StoredTwitchSession("token", "12345", "device", Instant.EPOCH)
 
+    @Test
+    fun `follow preference respects the participant list and an unavailable follow falls back to another participant`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val other = Channel(41, "other")
+            val followed = Channel(42, "participant", followed = true)
+            val campaign = campaign("509663").copy(allowedChannels = listOf(other, followed))
+            val follows = listOf(followed, Channel(99, "outsider", followed = true))
+            val api = client(server)
+            val otherStream = """{"data":{"user":{"id":"41","login":"other","stream":{"id":"live2"},"broadcastSettings":{"game":{"displayName":"Game"}}}}}"""
+            server.enqueue(MockResponse().setBody(otherStream))
+            server.enqueue(liveChannel())
+            val candidates = api.fetchEligibleChannels(session, campaign, limit = 1, followedChannels = follows)
+            assertEquals(listOf(41L, 42L), candidates.map { it.id })
+            assertTrue(candidates.last().followed)
+            server.enqueue(MockResponse().setBody(otherStream))
+            server.enqueue(MockResponse().setResponseCode(503))
+            val fallback = api.fetchEligibleChannels(session, campaign, limit = 1, followedChannels = follows).single()
+            assertEquals(41L, fallback.id)
+            assertFalse(fallback.followed)
+            assertEquals(4, server.requestCount)
+        }
+    }
+
     private fun campaign(gameId: String?) = Campaign(
         id = "campaign", name = "Event", gameName = "Special Events", gameId = gameId,
         allowedChannels = listOf(Channel(42, "participant")),

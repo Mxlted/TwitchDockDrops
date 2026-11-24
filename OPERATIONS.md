@@ -402,7 +402,24 @@ game. Reset settings and reset session both clear this list, as before.
 
 Known campaign/drop start times also wake promotion checks while another game is being watched.
 Campaigns newly published by Twitch are discovered at the configured inventory refresh or by manual
-refresh. The **Up next** list previews server-ranked eligible campaigns, not a guaranteed live channel.
+refresh. **Up next** shows the next watchable reward in each queued campaign, its artwork when
+available, and its confirmed minutes and target. Missing minutes appear as **Progress unknown**.
+The miner checks channel availability when it selects the campaign.
+
+Under **Settings**, enable **Prefer channels I follow** to favor followed streams offering the
+same eligible rewards. Streamer-specific rewards keep their place. The miner can discover
+eligible follows outside the top directory results.
+The preference starts off and takes effect on the next channel search. A manually selected stream
+continues until the usual switch or failover conditions apply.
+
+In **Campaigns**, **Waiting for account link** means Twitch reported the game account as unlinked.
+Use the campaign's **Link account** button when available, then refresh inventory. A running miner
+can claim the completed drop once Twitch reports the link. Drops made up entirely of Twitch badges
+or emotes can be claimed while unlinked.
+
+**Open Reward Campaigns** shows **Times earned** for grants reported by Twitch. Open **Details**
+to see separate counts for campaigns with several reward groups. **Unavailable** means Twitch
+did not supply a usable count. Earning and redeeming these promotions stays on Twitch.
 
 The unattended scheduler wakes for campaign/drop starts and ends, settings changes, channel controls,
 inventory deadlines, heartbeat deadlines, and claim retries. A sustained confirmed progress stall

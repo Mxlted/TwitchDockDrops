@@ -175,10 +175,12 @@ interface TwitchApi {
     fun nextChannelRestrictionExpiry(userId: String): Instant? = null
     suspend fun checkChannelEligibility(session: StoredTwitchSession, channelId: Long): Boolean =
         isChannelAllowed(session.userId, channelId)
+    suspend fun fetchLiveFollowedChannels(session: StoredTwitchSession): List<Channel> = emptyList()
     suspend fun fetchEligibleChannels(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int = 20,
+        followedChannels: List<Channel> = emptyList(),
     ): List<Channel>
     suspend fun fetchChannel(
         session: StoredTwitchSession,
@@ -591,7 +593,14 @@ class TwitchApiClient(
             .toMap()
 
         val campaignsResponse = gql(session, TwitchOperation.Campaigns.request())
-        val rewardListing = mapRewardCampaigns(campaignsResponse.path("data")["rewardCampaignsAvailableToUser"])
+        val listing = mapRewardCampaigns(campaignsResponse.path("data")["rewardCampaignsAvailableToUser"])
+        val rewardProgress = if (listing.campaigns.isNotEmpty()) {
+            optionalQuery(session, buildJsonObject {
+                put("operationName", "RewardCampaignProgress")
+                put("query", RewardProgressQuery)
+            })?.path("data", "currentUser", "inventory")?.get("viewerRewardDropCampaignsInProgress") as? JsonArray
+        } else null
+        val rewardListing = rewardProgress?.let(listing::withGrantCounts) ?: listing
         val campaignDiagnostics = campaignsResponse.graphQlDiagnostics("Campaign list")
         val availableSummaries = campaignsResponse.path("data", "currentUser")["dropCampaigns"].asArray()
             .mapNotNull { it.asObjectOrNull() }
@@ -668,31 +677,22 @@ class TwitchApiClient(
         }.getOrNullUnlessInvalidToken()
     }
 
+    override suspend fun fetchLiveFollowedChannels(session: StoredTwitchSession): List<Channel> {
+        val response = optionalQuery(session, buildJsonObject {
+            put("operationName", "FollowedLiveChannels")
+            put("query", FollowedLiveQuery)
+        })
+        return liveFollowedChannels(response?.path("data", "currentUser"), session.userId)
+    }
+
     override suspend fun fetchEligibleChannels(
         session: StoredTwitchSession,
         campaign: Campaign,
         limit: Int,
+        followedChannels: List<Channel>,
     ): List<Channel> {
-        val allowedChannels = campaign.allowedChannels
-            .distinctBy { it.login.lowercase() }
-            .take(MaxAclChannelChecks)
-        if (allowedChannels.isNotEmpty()) {
-            // Campaign ACL membership is the strongest eligibility signal Twitch exposes here.
-            // Page the live checks so large allow-lists remain bounded while later entries are reachable.
-            for (page in allowedChannels.chunked(limit.coerceIn(1, MaxAclChannelChecks))) {
-                val attempts = page.mapConcurrent(MaxConcurrentTwitchLookups) { channel ->
-                    runCatchingCancellable {
-                        fetchCampaignChannel(session, channel.login, campaign)
-                    }
-                }
-                val resolved = attempts.mapNotNull { it.getOrNullUnlessInvalidToken() }
-                if (resolved.isEmpty() && attempts.all { it.isFailure }) {
-                    throw attempts.firstNotNullOf { it.exceptionOrNull() }
-                }
-                val eligible = resolved.filter { it.online && it.dropsEnabled }
-                if (eligible.isNotEmpty()) return eligible
-            }
-            return emptyList()
+        if (campaign.allowedChannels.isNotEmpty()) {
+            return eligibleParticipants(session, campaign, limit, followedChannels)
         }
 
         val slugResponse = gql(
@@ -734,9 +734,76 @@ class TwitchApiClient(
                 dropsEnabled = true,
             )
         }.filter { it.online && it.dropsEnabled }.distinctBy { it.id }
-        return channels.mapConcurrent(MaxConcurrentTwitchLookups) { channel ->
+        val directory = channels.mapConcurrent(MaxConcurrentTwitchLookups) { channel ->
             channel.takeIf { checkChannelEligibility(session, channel.id) }
         }.filterNotNull()
+        if (followedChannels.isEmpty()) return directory
+        return includeVerifiedFollows(session, campaign, directory, followedChannels)
+    }
+
+    private suspend fun eligibleParticipants(
+        session: StoredTwitchSession,
+        campaign: Campaign,
+        limit: Int,
+        followedChannels: List<Channel>,
+    ): List<Channel> {
+        val allowed = campaign.allowedChannels.distinctBy { it.login.lowercase() }.take(MaxAclChannelChecks)
+        val followedById = followedChannels.associateBy { it.id }
+        fun isFollowed(channel: Channel) = followedById[channel.id]?.login.equals(channel.login, ignoreCase = true)
+        suspend fun checkParticipants(entries: List<Channel>) = entries.mapConcurrent(MaxConcurrentTwitchLookups) { entry ->
+            runCatchingCancellable {
+                val channel = fetchCampaignChannel(session, entry.login, campaign)
+                channel.takeIf {
+                    it.online && it.dropsEnabled && it.login.equals(entry.login, ignoreCase = true) && (entry.id <= 0 || it.id == entry.id)
+                }?.copy(followed = isFollowed(channel))
+            }
+        }
+
+        val pageSize = limit.coerceIn(1, MaxAclChannelChecks)
+        var pageFailure: Throwable? = null
+        for ((index, page) in allowed.chunked(pageSize).withIndex()) {
+            val attempts = checkParticipants(page)
+            val primary = attempts.mapNotNull { it.getOrNullUnlessInvalidToken() }
+            if (primary.isNotEmpty()) {
+                // Keep the ordinary eligible page. Later followed participants may compete for
+                // matching rewards, but cannot displace channels before the selector sees them.
+                val remainingFollows = allowed.drop((index + 1) * pageSize).filter(::isFollowed)
+                if (remainingFollows.isEmpty()) return primary
+                val extra = withTimeoutOrNull(10_000) {
+                    checkParticipants(remainingFollows).mapNotNull { it.getOrNullUnlessInvalidToken() }
+                }
+                return primary + extra.orEmpty()
+            }
+            if (attempts.all { it.isFailure }) pageFailure = attempts.first().exceptionOrNull()
+        }
+        pageFailure?.let { throw it }
+        return emptyList()
+    }
+
+    private suspend fun includeVerifiedFollows(
+        session: StoredTwitchSession,
+        campaign: Campaign,
+        directory: List<Channel>,
+        followedChannels: List<Channel>,
+    ): List<Channel> {
+        // A followed stream can be outside the directory page. Verify the exact campaign before
+        // granting it preference, even if the directory labeled the channel as Drops-enabled.
+        val directoryById = directory.associateBy { it.id }
+        val matches = followedChannels.mapNotNull { follow ->
+            val listed = directoryById[follow.id]
+            if (listed == null) follow else listed.takeIf { it.login.equals(follow.login, ignoreCase = true) }
+        }.filter(campaign::matchesStreamCategory)
+        val checked = withTimeoutOrNull(10_000) {
+            matches.take(MaxAclChannelChecks).mapConcurrent(MaxConcurrentTwitchLookups) { channel ->
+                val available = optionalQuery(session, TwitchOperation.AvailableDrops.request(buildJsonObject {
+                    put("channelID", channel.id.toString())
+                }))
+                val offers = channelOffersCampaign(available, channel.id, campaign.id) ?: return@mapConcurrent null
+                channel.copy(followed = true, dropsEnabled = offers && checkChannelEligibility(session, channel.id))
+            }.filterNotNull()
+        }.orEmpty()
+        val checkedIds = checked.mapTo(mutableSetOf()) { it.id }
+        return checked.filter { it.dropsEnabled } + directory.filterNot { it.id in checkedIds }
     }
 
     override suspend fun fetchChannel(
@@ -954,6 +1021,12 @@ class TwitchApiClient(
     }
 
     override fun newDeviceId(): String = UUID.randomUUID().toString().replace("-", "")
+
+    private suspend fun optionalQuery(session: StoredTwitchSession, request: JsonObject): JsonObject? =
+        withTimeoutOrNull(10_000) {
+            runCatchingCancellable { gql(session, request, watchRequest = true) }.getOrNullUnlessInvalidToken()
+                ?.takeIf { it["errors"] == null || (it["errors"] as? JsonArray)?.isEmpty() == true }
+        }
 
     private suspend fun gql(
         session: StoredTwitchSession,
@@ -1334,6 +1407,10 @@ enum class TwitchOperation(
         "DirectoryPage_Game",
         "cb5dc816e139dcb8a118f14b4b677d59abc224a4b016c4bc2bb00a47fe0ddec4",
     ),
+    AvailableDrops(
+        "DropsHighlightService_AvailableDrops",
+        "9a62a09bce5b53e26e64a671e530bc599cb6aab1e5ba3cbd5d85966d3940716f",
+    ),
     SlugRedirect(
         "DirectoryGameRedirect",
         "1f0300090caceec51f33c5e20647aceff9017f740f223c3c532ba6fa59f6b6cc",
@@ -1366,8 +1443,7 @@ private fun JsonObject.toCampaign(
     val status = this["status"].asStringOrNull()
     val linkUrl = this["accountLinkURL"].asStringOrNull()
     val self = this["self"].asObjectOrNull()
-    val linked = self?.get("isAccountConnected").asBool(false)
-    val linkStatusKnown = self?.containsKey("isAccountConnected") == true || linkUrl != null
+    val linked = (self?.get("isAccountConnected") as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
     val allowedChannels = this.path("allow")["channels"].asArray()
         .mapNotNull { it.asObjectOrNull()?.toAllowedChannel() }
     val expired = status == "EXPIRED" || (endsAt != null && now >= endsAt)
@@ -1388,8 +1464,8 @@ private fun JsonObject.toCampaign(
         linkUrl = linkUrl,
         startsAt = startsAt,
         endsAt = endsAt,
-        linked = linked,
-        linkStatusKnown = linkStatusKnown,
+        linked = linked == true,
+        linkStatusKnown = linked != null,
         active = active,
         upcoming = upcoming,
         expired = expired,
@@ -1435,15 +1511,16 @@ private fun mergeCampaignRecords(
 private fun JsonObject.toCampaignDrop(claimedBenefits: Map<String, Instant>): CampaignDrop {
     val dropId = this["id"].asStringOrNull()?.trim()?.takeIf(String::isNotEmpty)
         ?: throw IllegalArgumentException("missing a nonblank id")
-    val benefits = this["benefitEdges"].asArray().mapNotNull { benefit ->
-        benefit.asObjectOrNull()?.toDropReward()
+    val benefits = this["benefitEdges"].asArray().map { benefit ->
+        benefit.asObjectOrNull()?.toDropReward() ?: DropReward("Reward", "UNKNOWN")
     }
     val startsAt = this["startAt"].asInstantOrNull()
     val endsAt = this["endAt"].asInstantOrNull()
-    val currentMinutes = this.path("self")["currentMinutesWatched"].let { value ->
-        if (value == null) 0 else value.asIntOrNull()
-            ?: throw IllegalArgumentException("currentMinutesWatched is not an integer")
-    }.coerceAtLeast(0)
+    val reportedMinutes = this.path("self")["currentMinutesWatched"]?.takeUnless { it == JsonNull }?.let {
+        it.asIntOrNull()?.takeIf { minutes -> minutes >= 0 }
+            ?: throw IllegalArgumentException("currentMinutesWatched is not a nonnegative integer")
+    }
+    val currentMinutes = reportedMinutes ?: 0
     val requiredMinutes = this["requiredMinutesWatched"].asIntOrNull()
         ?: throw IllegalArgumentException("requiredMinutesWatched is not an integer")
     require(requiredMinutes >= 0) { "requiredMinutesWatched is negative" }
@@ -1464,6 +1541,7 @@ private fun JsonObject.toCampaignDrop(claimedBenefits: Map<String, Instant>): Ca
         id = dropId,
         name = this["name"].asString("Drop"),
         currentMinutes = displayedMinutes,
+        progressKnown = isClaimed || reportedMinutes != null,
         requiredMinutes = requiredMinutes,
         progress = if (requiredMinutes <= 0) 0f else (displayedMinutes.toFloat() / requiredMinutes).coerceIn(0f, 1f),
         isClaimed = isClaimed,

@@ -251,7 +251,7 @@ class WebServerTest {
         execute(
             "/api/settings",
             method = "PUT",
-            body = """{"watchIntervalSeconds":21,"fallbackToOtherGames":true}""",
+            body = """{"watchIntervalSeconds":21,"fallbackToOtherGames":true,"preferFollowedChannels":true}""",
         ).use { response ->
             assertEquals(200, response.code)
             assertEquals("{\"ok\":true}", response.body!!.string())
@@ -260,6 +260,7 @@ class WebServerTest {
         val restarted = SettingsRepository(directory).settings.value
         assertEquals(21, restarted.watchIntervalSeconds)
         assertTrue(restarted.fallbackToOtherGames)
+        assertTrue(restarted.preferFollowedChannels)
     }
 
     @Test
@@ -332,6 +333,7 @@ class WebServerTest {
         val invalid = listOf(
             "/api/settings" to """{"watchIntervalSeconds":"59"}""",
             "/api/settings" to """{"fallbackToOtherGames":"true"}""",
+            "/api/settings" to """{"preferFollowedChannels":"true"}""",
             "/api/settings" to """{"inventoryRefreshMinutes":-1}""",
             "/api/channels/select" to """{"channelId":-1}""",
             "/api/priorities/move" to """{"gameName":"Game","offset":99}""",
@@ -459,7 +461,7 @@ private object NoopTwitchApi : TwitchApi {
     override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = unused()
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken = unused()
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = emptyList()
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> = emptyList()
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = emptyList()
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
     override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel): Boolean = false
     override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? = null

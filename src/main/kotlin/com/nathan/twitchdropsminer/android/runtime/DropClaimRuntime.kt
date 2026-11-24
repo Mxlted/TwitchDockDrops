@@ -40,6 +40,9 @@ internal object DropClaimResolver {
         if (drop.isClaimed) {
             return DropClaimPreparation.NotClaimable("Drop is already claimed.")
         }
+        if (campaign.awaitsAccountLink(drop)) {
+            return DropClaimPreparation.NotClaimable("Waiting for Twitch to confirm the game account link.")
+        }
         if (session.capabilities.requiresClaimEvidence &&
             (!drop.claimEvidenceKnown || drop.claimId.isNullOrBlank())) {
             return DropClaimPreparation.NotClaimable("Awaiting Twitch inventory claim eligibility and identifier.")

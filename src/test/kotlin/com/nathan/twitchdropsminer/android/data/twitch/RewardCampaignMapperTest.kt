@@ -10,7 +10,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -52,6 +54,9 @@ class RewardCampaignMapperTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{"dropCampaignsInProgress":[]}}}}"""))
             server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"dropCampaigns":[]},"rewardCampaignsAvailableToUser":[$record]}}"""))
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{"viewerRewardDropCampaignsInProgress":[
+                {"id":"reward","rewardGroups":[{"id":"chat","rewards":[{"name":"Badge"}],"self":{"grantCount":3}}]}
+            ]}}}}"""))
             server.start()
             val client = TwitchApiClient(OkHttpClient(), gqlEndpoint = server.url("/gql").toString(),
                 twitchWebBaseUrl = server.url("/").toString(), oauthBaseUrl = server.url("/").toString())
@@ -59,9 +64,45 @@ class RewardCampaignMapperTest {
             assertTrue(inventory.campaigns.isEmpty())
             assertTrue(inventory.rewardCampaignsAvailable)
             assertEquals("reward", inventory.rewardCampaigns.single().id)
+            assertEquals(3, inventory.rewardCampaigns.single().rewardGroups.single().timesEarned)
             server.takeRequest()
             val request = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
             assertEquals("true", request.getValue("variables").jsonObject.getValue("fetchRewardCampaigns").toString())
+            assertTrue(server.takeRequest().body.readUtf8().contains("grantCount"))
+        }
+    }
+
+    @Test
+    fun `grant counts belong to each group and an unconfirmed count stays unknown`() {
+        val groups = listOf("zero", "three", "missing", "negative", "string", "boolean", "duplicate")
+        val metadata = groups.joinToString(prefix = "[", postfix = "]") { """{"id":"$it","rewards":[{"name":"Same name"}]}""" }
+        val campaign = JsonObject(record.jsonObject + ("rewardGroups" to Json.parseToJsonElement(metadata)))
+        val listing = mapRewardCampaigns(JsonArray(listOf(campaign)))
+        val readings = Json.parseToJsonElement("""[
+            {"id":"other","rewardGroups":[{"id":"missing","self":{"grantCount":9}}]},
+            {"id":"reward","rewardGroups":[
+                {"id":"three","self":{"grantCount":3}},{"id":"zero","self":{"grantCount":0}},
+                {"id":"negative","self":{"grantCount":-1}},{"id":"string","self":{"grantCount":"5"}},
+                {"id":"boolean","self":{"grantCount":true}},{"id":"duplicate","self":{"grantCount":1}},
+                {"id":"duplicate","self":{"grantCount":2}}]}
+        ]""").jsonArray
+        val counts = listing.withGrantCounts(readings).campaigns.single().rewardGroups.map { it.timesEarned }
+        assertEquals(listOf(0, 3, null, null, null, null, null), counts)
+    }
+
+    @Test
+    fun `a failed optional progress request keeps the listing and regular drop inventory usable`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{"dropCampaignsInProgress":[]}}}}"""))
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"dropCampaigns":[]},"rewardCampaignsAvailableToUser":[$record]}}"""))
+            server.enqueue(MockResponse().setBody("""{"data":null,"errors":[{"message":"unsupported field"}]}"""))
+            server.start()
+            val client = TwitchApiClient(OkHttpClient(), gqlEndpoint = server.url("/gql").toString())
+            val inventory = client.fetchCampaignInventory(StoredTwitchSession("fixture", "42", "device", Instant.EPOCH))
+            assertTrue(inventory.rewardCampaignsAvailable)
+            assertEquals("reward", inventory.rewardCampaigns.single().id)
+            assertFalse(inventory.isPartial)
+            assertTrue(inventory.rewardCampaigns.single().rewardGroups.isEmpty())
         }
     }
 }

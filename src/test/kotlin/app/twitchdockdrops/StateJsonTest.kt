@@ -5,6 +5,8 @@ import com.nathan.twitchdropsminer.android.data.model.BrowserRenewalNotice
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
 import com.nathan.twitchdropsminer.android.data.model.Channel
+import com.nathan.twitchdropsminer.android.data.model.DropReward
+import com.nathan.twitchdropsminer.android.data.model.RewardGroup
 import com.nathan.twitchdropsminer.android.data.model.LocalLogEntry
 import com.nathan.twitchdropsminer.android.data.model.LoginSession
 import com.nathan.twitchdropsminer.android.data.model.LoginState
@@ -106,6 +108,7 @@ class StateJsonTest {
         val reward = com.nathan.twitchdropsminer.android.data.model.RewardCampaign(
             "reward", "Celebration", "Twitch", null, "Watch participating channels",
             Instant.parse("2026-01-01T00:00:00Z"), Instant.parse("2027-01-01T00:00:00Z"), listOf("Badge"),
+            listOf(RewardGroup("internal-group", listOf("Badge"), 3)),
         )
         val encoded = StateJson().encode(RuntimeSnapshot(rewardCampaigns = listOf(reward),
             rewardCampaignsAvailable = true), AppSettings(), emptyList())
@@ -114,7 +117,32 @@ class StateJsonTest {
         assertEquals("Celebration", snapshot.getValue("rewardCampaigns").jsonArray.single().jsonObject.getValue("name").jsonPrimitive.content)
         assertTrue(snapshot.getValue("campaigns").jsonArray.isEmpty())
         assertTrue(snapshot.getValue("selectionPreview").jsonArray.isEmpty())
+        val group = snapshot.getValue("rewardCampaigns").jsonArray.single().jsonObject.getValue("rewardGroups").jsonArray.single().jsonObject
+        assertEquals(setOf("rewardNames", "timesEarned"), group.keys)
+        assertEquals("3", group.getValue("timesEarned").toString())
+        assertFalse(encoded.contains("internal-group"))
         assertEquals("0", snapshot.getValue("activeCampaignCount").toString())
+    }
+
+    @Test
+    fun `queue identifies the watchable reward while a completed game drop waits for linking`() {
+        val skin = DropReward("Skin", "DIRECT_ENTITLEMENT")
+        val badge = DropReward("Badge", "BADGE", "https://example.test/badge.png")
+        val waiting = CampaignDrop("skin", "Skin", 30, 30, 1f, false, true, listOf(skin))
+        val blocked = waiting.copy(id = "later", currentMinutes = 5, canClaim = false, preconditionDropIds = listOf("skin"))
+        val next = waiting.copy(id = "badge", currentMinutes = 9, canClaim = false, rewards = listOf(badge))
+        val campaign = Campaign("c", "Campaign", "Game", linked = false, active = true, drops = listOf(waiting, blocked, next))
+        val encoded = Json.parseToJsonElement(StateJson().encode(RuntimeSnapshot(campaigns = listOf(campaign)),
+            AppSettings(preferFollowedChannels = true), emptyList())).jsonObject
+        val data = encoded.getValue("snapshot").jsonObject
+        val row = data.getValue("campaigns").jsonArray.single().jsonObject
+        assertEquals("true", encoded.getValue("settings").jsonObject.getValue("preferFollowedChannels").toString())
+        assertEquals("badge", row.getValue("nextDropId").jsonPrimitive.content)
+        assertEquals("c", data.getValue("selectionPreview").jsonArray.single().jsonPrimitive.content)
+        val serialized = row.getValue("drops").jsonArray.first().jsonObject
+        assertEquals("true", serialized.getValue("awaitingAccountLink").toString())
+        assertEquals("false", serialized.getValue("canClaim").toString())
+        assertEquals("true", serialized.getValue("completed").toString())
     }
 
     @Test

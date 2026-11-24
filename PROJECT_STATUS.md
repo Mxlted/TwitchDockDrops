@@ -3,6 +3,31 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Claim deferrals, Up next rewards, and repeat grants - 2026-11-24
+
+- Completed game rewards stay visible while Twitch reports the account is unlinked. Waiting creates
+  no claim intent, cooldown, or history entry. Missing link evidence on a subsequent refresh keeps
+  the deferral in the current session. A confirmed link allows the next eligible claim. Drops whose
+  benefits are all Twitch badges or emotes can still be claimed. [Upstream claim change](https://github.com/rangermix/TwitchDropsMiner/pull/222)
+- Up next uses the server-selected watchable drop, including reward filters and prerequisites. It
+  shows reward artwork and confirmed minutes toward the target, with an unknown state for missing
+  progress. **Prefer channels I follow** defaults off. It considers up to 100 live follows and
+  preserves game priority, participant restrictions, and distinct streamer-specific rewards.
+  [Upstream queue change](https://github.com/rangermix/TwitchDropsMiner/pull/207) · [Follow preference](https://github.com/rangermix/TwitchDropsMiner/pull/209)
+- Open Reward Campaigns shows Twitch's **Times earned** per reward group. A failed count lookup
+  leaves timed Drops and the promotion listing available. Repeat grants are display-only.
+  [Upstream v2.7.0](https://github.com/rangermix/TwitchDropsMiner/releases/tag/v2.7.0)
+- `gradle clean test installDist --offline` built the distribution and passed all 324 JVM tests.
+  The Node suite passed 64 tests and skipped two POSIX-only tests on Windows. Both changed scripts
+  passed syntax checks. Four Playwright cases passed across desktop and mobile in both themes.
+- All 102 files in `docker-server/` matched their sources by SHA-256. The base and browser-enabled
+  Compose configurations validated from that folder with both defaults and `.env.example`.
+  Docker Desktop's engine was stopped, so container startup was unverified.
+
+Live linking and subsequent claiming, followed-stream discovery with the operator's account, and
+grant counts against Twitch inventory still need manual verification. The dashboard fixtures
+exercise desktop/mobile presentation in dark and light themes.
+
 ## Docker browser proof expiry and recovery - 2026-11-24
 
 The reported watch error came from the local browser proof freshness check. The log established
@@ -597,6 +622,10 @@ Remaining live/manual verification:
 - [x] Returning campaigns inherit saved category order; known starts wake active promotion checks
 - [x] In-flight promotion lookups cannot busy-loop on an overdue timer
 - [x] Server-ranked Up next respects exclusions, eligibility, and custom fallback settings
+- [x] Up next shows the next watchable reward and its confirmed minutes
+- [x] Optional follow preference breaks ties between streams with matching eligible rewards
+- [x] Confirmed unlinked game rewards wait for linking before automatic claim
+- [x] Open Reward Campaigns shows account grant counts per reward group
 - [x] Campaign sorting/paging, collapsible priority editor, and live-update focus preservation are available
 - [x] Full priority lists reject additions without silently displacing saved games
 - [x] Root Gradle JVM application compiles its own platform-neutral miner core

@@ -341,6 +341,65 @@ class ChannelRestrictionsTest {
         }
     }
 
+    @Test fun `followed streams outside the directory need matching game campaign and account eligibility`() = runBlocking {
+        MockWebServer().use { server ->
+            val offerChecks = CopyOnWriteArrayList<String>()
+            val nodes = (41..46).joinToString(",") { id ->
+                val gameId = if (id == 46) "another" else "game"
+                """{"node":{"id":"$id","login":"user$id","stream":{"id":"live$id","game":{"id":"$gameId","displayName":"Game"}}}}"""
+            }
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                    val id = (body["variables"] as? JsonObject)?.get("channelID")?.jsonPrimitive?.content
+                    val result = when (body["operationName"]!!.jsonPrimitive.content) {
+                        "FollowedLiveChannels" -> """{"data":{"currentUser":{"id":"12345","followedLiveUsers":{"edges":[$nodes]}}}}"""
+                        "DirectoryGameRedirect" -> """{"data":{"game":{"slug":"game"}}}"""
+                        "DirectoryPage_Game" -> {
+                            val streams = listOf(40, 42, 44).joinToString(",") { channelId ->
+                                """{"node":{"id":"live$channelId","viewersCount":1000,"broadcaster":{"id":"$channelId","login":"user$channelId"}}}"""
+                            }
+                            """{"data":{"game":{"streams":{"edges":[$streams]}}}}"""
+                        }
+                        "ChannelBanStatus" -> response(if (id == "45") """{"isPermanent":true}""" else "null", id!!).toString()
+                        "DropsHighlightService_AvailableDrops" -> {
+                            offerChecks += id!!
+                            when (id) {
+                                "42" -> """{"data":{"channel":{"viewerDropCampaigns":[{"id":"other"}]}}}"""
+                                "43" -> """{"data":{"channel":{"id":"wrong","viewerDropCampaigns":[{"id":"campaign"}]}}}"""
+                                "44" -> """{"errors":[{"message":"unsupported"}]}"""
+                                else -> """{"data":{"channel":{"id":"$id","viewerDropCampaigns":[{"id":"campaign"}]}}}"""
+                            }
+                        }
+                        else -> return MockResponse().setResponseCode(400)
+                    }
+                    return MockResponse().setBody(result)
+                }
+            }
+            server.start()
+            val api = client(server)
+            val session = session()
+            val campaign = Campaign("campaign", "Campaign", "Game", gameId = "game")
+            val follows = api.fetchLiveFollowedChannels(session)
+            assertEquals(6, follows.size)
+            val candidates = api.fetchEligibleChannels(session, campaign, followedChannels = follows)
+            assertEquals(setOf(40L, 41L, 44L), candidates.map { it.id }.toSet())
+            assertEquals(41L, candidates.single { it.followed }.id)
+            assertEquals(setOf("41", "42", "43", "44", "45"), offerChecks.toSet())
+        }
+    }
+
+    @Test fun `unusable or wrong-account follows leave directory selection available`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"id":"different","followedLiveUsers":{"edges":[]}}}}"""))
+            server.enqueue(MockResponse().setResponseCode(503))
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":null},"errors":[{"message":"no data"}]}"""))
+            server.start()
+            val api = client(server)
+            repeat(3) { assertTrue(api.fetchLiveFollowedChannels(session()).isEmpty()) }
+        }
+    }
+
     private fun session(): StoredTwitchSession {
         val context = BrowserSessionContext.parse(buildJsonObject {
             put("version", 1); put("captured_at", now.epochSecond); put("expires_at", now.plusSeconds(3600).epochSecond)

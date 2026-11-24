@@ -2,6 +2,8 @@ package com.nathan.twitchdropsminer.android.data.model
 
 import java.time.Instant
 
+private val TwitchOnlyRewardTypes = setOf("BADGE", "EMOTE")
+
 enum class LoginState {
     Unknown,
     LoggedOut,
@@ -120,6 +122,7 @@ data class Campaign(
     val gameId: String? = null,
     val publicCatalog: Boolean = false,
     val accountStateUsable: Boolean = true,
+    val previouslyUnlinked: Boolean = false,
 ) {
     // Public discovery permits a supervised attempt, never an assertion of linkage.
     val canProbeAccount: Boolean
@@ -127,6 +130,16 @@ data class Campaign(
     fun permitsCrossCategoryChannel(channel: Channel): Boolean =
         gameId in setOf("509663", "509672") && allowedChannels.any {
             it.id > 0 && it.id == channel.id && it.login.equals(channel.login, ignoreCase = true)
+        }
+
+    fun matchesStreamCategory(channel: Channel): Boolean =
+        if (gameId != null && channel.gameId != null) gameId == channel.gameId
+        else gameName.equals(channel.game, ignoreCase = true)
+
+    fun includesStream(channel: Channel): Boolean =
+        if (!matchesStreamCategory(channel)) permitsCrossCategoryChannel(channel)
+        else allowedChannels.isEmpty() || allowedChannels.any {
+            (it.id <= 0 || it.id == channel.id) && it.login.equals(channel.login, ignoreCase = true)
         }
 
     val progress: Float
@@ -146,8 +159,17 @@ data class Campaign(
     val hasEarnableDrops: Boolean
         get() = hasEarnableDropsAt(Instant.now())
 
+    val unlinkedForClaims: Boolean
+        get() = !linked && (linkStatusKnown || previouslyUnlinked)
+
+    fun claimRequiresAccountLink(drop: CampaignDrop): Boolean =
+        unlinkedForClaims && (drop.rewards.isEmpty() || drop.rewards.any { it.filterType() !in TwitchOnlyRewardTypes })
+
+    fun awaitsAccountLink(drop: CampaignDrop): Boolean =
+        !drop.isClaimed && (drop.canClaim || drop.hasCompletedProgress) && claimRequiresAccountLink(drop)
+
     fun hasEarnableDropsAt(now: Instant): Boolean = drops.any {
-            !it.isClaimed &&
+            !it.isClaimed && !awaitsAccountLink(it) &&
                 (
                     (it.remainingMinutes > 0 && it.isWatchableAt(now)) ||
                         it.canClaim ||
@@ -202,7 +224,7 @@ data class Campaign(
             .map { drop -> drop.id }
             .toSet()
         val farmableDrops = orderedDrops.filter { drop ->
-            !drop.isClaimed &&
+            !drop.isClaimed && !awaitsAccountLink(drop) &&
                 drop.requiredMinutes > 0 &&
                 drop.remainingMinutes > 0 &&
                 !drop.hasCompletedProgress &&
@@ -228,7 +250,7 @@ data class Campaign(
         val preferredDrop = preferredDropId?.let { id ->
             drops.firstOrNull { drop ->
                 drop.id == id &&
-                    !drop.isClaimed &&
+                    !drop.isClaimed && !awaitsAccountLink(drop) &&
                     (
                         (
                             drop.requiredMinutes > 0 &&
@@ -246,7 +268,7 @@ data class Campaign(
         }
         return watchableDrop(preferredDropId, now)
             ?: orderedDrops.firstOrNull { drop ->
-                !drop.isClaimed &&
+                !drop.isClaimed && !awaitsAccountLink(drop) &&
                     (drop.canClaim || drop.hasCompletedProgress) &&
                     drop.hasSatisfiedPrerequisites(knownDropIds, claimedDropIds)
             }
@@ -270,7 +292,7 @@ data class Campaign(
             .map { candidate -> candidate.id }
             .toSet()
         return drops.inEarningOrder().filter { drop ->
-            !drop.isClaimed && drop.eligibleByFilter &&
+            !drop.isClaimed && drop.eligibleByFilter && !awaitsAccountLink(drop) &&
                 (drop.canClaim || drop.hasCompletedProgress) &&
                 drop.hasSatisfiedPrerequisites(knownDropIds, claimedDropIds)
         }
@@ -341,6 +363,7 @@ data class Channel(
     val gameId: String? = null,
     val title: String? = null,
     val login: String = name,
+    val followed: Boolean = false,
 ) {
     val statusLabel: String
         get() = when {

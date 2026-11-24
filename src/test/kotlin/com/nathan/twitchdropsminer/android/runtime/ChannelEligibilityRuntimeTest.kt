@@ -174,7 +174,7 @@ private class EligibilityApi(private val promote: Boolean = false) : TwitchApi {
     }
     override suspend fun validateAccessToken(accessToken: String) = ValidatedToken("12345", TwitchClientId)
     override suspend fun fetchCampaigns(session: StoredTwitchSession) = if (promote) listOf(campaign("first", "First Game"), campaign("second", "Second Game")) else listOf(campaign("second", "Second Game"))
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> {
+    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> {
         if (promote && campaign.id == "first") {
             firstLookups.incrementAndGet()
             return if (firstAvailable) listOf(channel(40, "First Game")) else emptyList()
