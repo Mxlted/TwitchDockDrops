@@ -15,6 +15,7 @@ import com.nathan.twitchdropsminer.android.data.model.LoginState
 import com.nathan.twitchdropsminer.android.data.model.RuntimeActivity
 import com.nathan.twitchdropsminer.android.data.model.RuntimePhase
 import com.nathan.twitchdropsminer.android.data.model.RuntimeSnapshot
+import com.nathan.twitchdropsminer.android.data.model.SessionCapabilities
 import com.nathan.twitchdropsminer.android.data.model.StoredTwitchSession
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
 import com.nathan.twitchdropsminer.android.data.model.BrowserLeaseUnavailableException
@@ -23,8 +24,11 @@ import com.nathan.twitchdropsminer.android.data.model.BrowserServiceUnavailableE
 import com.nathan.twitchdropsminer.android.data.model.inEarningOrder
 import com.nathan.twitchdropsminer.android.data.network.NetworkStatusProvider
 import com.nathan.twitchdropsminer.android.data.twitch.CurrentDropProgress
+import com.nathan.twitchdropsminer.android.data.twitch.DeviceAuthorization
 import com.nathan.twitchdropsminer.android.data.twitch.DeviceAuthorizationException
 import com.nathan.twitchdropsminer.android.data.twitch.DeviceTokenPollResult
+import com.nathan.twitchdropsminer.android.data.twitch.TokenResponse
+import com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApi
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApiErrorType
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApiException
@@ -107,6 +111,7 @@ class LocalMinerRuntime(
     private var authJob: Job? = null
     private var inventoryRefreshJob: Job? = null
     private var browserRenewalJob: Job? = null
+    private var tvRenewal: TvRenewalRequest? = null
     // Keep explicit Stop authoritative even when its durable write fails.
     private var miningRequested = settingsRepository.settings.value.miningRequested
     private var browserLease: String? = null
@@ -312,6 +317,7 @@ class LocalMinerRuntime(
                 inventoryComplete = false,
                 inventoryStatus = null,
                 catalogUpdatedAt = null,
+                rewardCatalogUpdatedAt = null,
                 campaigns = emptyList(),
                 rewardCampaigns = emptyList(),
                 rewardCampaignsAvailable = false,
@@ -341,6 +347,7 @@ class LocalMinerRuntime(
         }
         if (!miningRequested) return // An explicit Stop can precede a queued automatic resume.
         if (authJob?.isActive == true || browserAdmission.pending()) return
+        if (_snapshot.value.account.tvAccessPaused) return
         if (_snapshot.value.account.browserProofExpired) {
             updateSnapshot(RuntimePhase.Idle, "Waiting for browser renewal") { it.copy(miningActive = true) }
             return
@@ -475,7 +482,7 @@ class LocalMinerRuntime(
     private suspend fun handleRefreshInventory() {
         if (shuttingDown) return
         if (authJob?.isActive == true || browserAdmission.pending()) return
-        if (_snapshot.value.account.browserProofExpired) return
+        if (_snapshot.value.account.browserProofExpired || _snapshot.value.account.tvAccessPaused) return
         if (miningJob?.isActive == true) {
             inventoryRefreshRequests.update { it + 1L }
             _snapshot.update {
@@ -571,9 +578,18 @@ class LocalMinerRuntime(
         if (command.expectedSessionGeneration != sessionGeneration) {
             return
         }
-        browserRenewalJob?.cancel(); browserRenewalJob = null
+        val expiredSession = secureSessionStore.twitchSession()
+        val renewableTv = expiredSession?.takeIf { it.capabilities == SessionCapabilities.AndroidTv && it.refreshToken != null }
+        if (renewableTv != null) {
+            if (_snapshot.value.account.tvAccessPaused) return
+            if (tvRenewal?.generation != sessionGeneration) scheduleTvRenewal(renewableTv)
+        } else {
+            browserRenewalJob?.cancel()
+            browserRenewalJob = null
+            sessionGeneration++
+        }
+        val renewal = tvRenewal?.takeIf { renewableTv != null && it.generation == sessionGeneration }
         browserAdmission.clear()
-        sessionGeneration += 1L
         authRunGeneration += 1L
         miningRunGeneration += 1L
         inventoryRefreshRunGeneration += 1L
@@ -585,22 +601,28 @@ class LocalMinerRuntime(
         inventoryRefreshJob = null
         waitingForNetwork = false
         revokeBrowserLease()
-        val expiredSession = secureSessionStore.twitchSession()
-        if (expiredSession?.refreshToken == null) secureSessionStore.clear()
-        else scheduleTvRenewal(expiredSession.copy(tokenExpiresAt = now()))
+        if (renewableTv == null) secureSessionStore.clear()
         appendActivity(RuntimePhase.Authenticating, "Stored Twitch session expired")
         updateSnapshot(RuntimePhase.Authenticating, "Stored Twitch session needs renewal") {
+            val renewing = renewal != null && !renewal.reconnectRequired
+            val status = when {
+                renewing -> "Renewing your saved TV sign-in"
+                renewal != null -> "TV renewal needs reconnection. Request a new TV code or use browser login"
+                else -> "Twitch session expired"
+            }
             it.copy(
-                account = LoginSession(LoginState.Expired, "Twitch session expired", method = expiredSession?.capabilities?.method ?: it.account.method),
+                account = LoginSession(if (renewing) LoginState.Renewing else LoginState.Expired, status,
+                    method = expiredSession?.capabilities?.method ?: it.account.method),
                 channels = it.channels.map { channel -> channel.copy(watching = false) },
                 currentChannel = null,
                 activeCampaign = null,
                 activeDrop = null,
                 miningActive = false,
                 channelSearchInProgress = false,
-                error = command.message ?: "Twitch session expired",
+                error = if (renewing) null else command.message ?: "Twitch session expired",
             )
         }
+        renewal?.wake?.complete(Unit)
     }
 
     private suspend fun reportUnexpectedCommandFailure(command: RuntimeCommand, error: Throwable) {
@@ -701,7 +723,7 @@ class LocalMinerRuntime(
                 "Starting Twitch device login",
                 "No Twitch password is collected by this app.",
             )
-            var authorization: com.nathan.twitchdropsminer.android.data.twitch.DeviceAuthorization? = null
+            var authorization: DeviceAuthorization? = null
             var requestFailures = 0
             while (currentCoroutineContext().isActive && authorization == null) {
                 ensureCurrentAuthentication(authGeneration)
@@ -718,7 +740,11 @@ class LocalMinerRuntime(
                 } catch (error: Throwable) {
                     ensureCurrentAuthentication(authGeneration)
                     requestFailures += 1
-                    val retryDelay = RuntimeRetryBackoff.delayFor(requestFailures)
+                    if (television && !isTransientDeviceFailure(error)) throw error
+                    if (television && requestFailures >= 4) {
+                        error("Twitch could not issue a TV code after four attempts. Request a new code or use browser login.")
+                    }
+                    val retryDelay = deviceLoginRetryDelay(requestFailures, error)
                     updateSnapshot(RuntimePhase.Connecting, "Twitch login temporarily unavailable") {
                         it.copy(
                             account = LoginSession(LoginState.LoginRequired, "Preparing Twitch device login", method = if (television) "android_tv" else "device"),
@@ -748,127 +774,31 @@ class LocalMinerRuntime(
                 )
             }
 
-            var pollFailures = 0
-            var validationFailures = 0
-            var issuedToken: com.nathan.twitchdropsminer.android.data.twitch.TokenResponse? = null
-            var pollIntervalSeconds = activeAuthorization.intervalSeconds
-            while (
-                currentCoroutineContext().isActive &&
-                now().isBefore(activeAuthorization.expiresAt)
-            ) {
-                if (issuedToken == null) {
-                    delay(
-                        minOf(
-                            pollIntervalSeconds * 1000L,
-                            Duration.between(now(), activeAuthorization.expiresAt)
-                                .toMillis()
-                                .coerceAtLeast(0L),
-                        ),
+            val token = pollForDeviceToken(authenticationApi, activeAuthorization, deviceId, authGeneration)
+            if (token == null) {
+                ensureCurrentAuthentication(authGeneration)
+                updateSnapshot(RuntimePhase.Error, "Twitch device code expired") {
+                    it.copy(
+                        account = LoginSession(LoginState.LoginRequired, "Device code expired", method = it.account.method),
+                        error = "Twitch device code expired. Start login again.",
                     )
-                    ensureCurrentAuthentication(authGeneration)
-                    if (!awaitUsableNetworkBefore(activeAuthorization.expiresAt)) {
-                        break
-                    }
-                    ensureCurrentAuthentication(authGeneration)
-                    val pollResult = try {
-                        authenticationApi.pollDeviceToken(
-                            activeAuthorization.deviceCode,
-                            deviceId,
-                        ).also { ensureCurrentAuthentication(authGeneration) }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: DeviceAuthorizationException) {
-                        throw error
-                    } catch (error: Throwable) {
-                        ensureCurrentAuthentication(authGeneration)
-                        pollFailures += 1
-                        val retryDelay = RuntimeRetryBackoff.delayFor(pollFailures)
-                        updateSnapshot(RuntimePhase.Authenticating, "Waiting for Twitch activation") {
-                            it.copy(
-                                error = "${error.message ?: "Twitch login polling was interrupted."} " +
-                                    "Retrying in ${retryDelay.runtimeLabel()}.",
-                            )
-                        }
-                        delay(
-                            minOf(
-                                retryDelay.toMillis(),
-                                Duration.between(now(), activeAuthorization.expiresAt)
-                                    .toMillis()
-                                    .coerceAtLeast(0L),
-                            ),
-                        )
-                        continue
-                    }
-                    pollFailures = 0
-                    when (pollResult) {
-                        DeviceTokenPollResult.AuthorizationPending -> continue
-                        DeviceTokenPollResult.SlowDown -> {
-                            pollIntervalSeconds = (pollIntervalSeconds + 5).coerceAtMost(60)
-                            continue
-                        }
-
-                        is DeviceTokenPollResult.Authorized -> issuedToken = pollResult.token
-                    }
                 }
-                ensureCurrentAuthentication(authGeneration)
-                if (!awaitUsableNetworkBefore(activeAuthorization.expiresAt)) {
-                    break
-                }
-                ensureCurrentAuthentication(authGeneration)
-                val token = issuedToken
-                updateSnapshot(RuntimePhase.Authenticating, "Validating Twitch login") {
-                    it.copy(account = it.account.copy(statusText = "Validating Twitch account and inventory",
-                        oauthCode = null, oauthUrl = null, deviceCode = null))
-                }
-                val validated = try {
-                    authenticationApi.validateAccessToken(token.accessToken).also {
-                        ensureCurrentAuthentication(authGeneration)
-                    }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Throwable) {
-                    ensureCurrentAuthentication(authGeneration)
-                    if (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken) {
-                        throw error
-                    }
-                    validationFailures += 1
-                    val retryDelay = RuntimeRetryBackoff.delayFor(validationFailures)
-                    updateSnapshot(RuntimePhase.Authenticating, "Validating Twitch login") {
-                        it.copy(
-                            error = "${error.message ?: "Twitch login validation was interrupted."} " +
-                                "Retrying in ${retryDelay.runtimeLabel()}.",
-                        )
-                    }
-                    delay(
-                        minOf(
-                            retryDelay.toMillis(),
-                            Duration.between(now(), activeAuthorization.expiresAt)
-                                .toMillis()
-                                .coerceAtLeast(0L),
-                        ),
-                    )
-                    continue
-                }
-                ensureCurrentAuthentication(authGeneration)
-                val acceptedSession = StoredTwitchSession(
-                    accessToken = token.accessToken, userId = validated.userId, deviceId = deviceId,
-                    savedAt = now(), username = validated.username,
-                    clientId = if (television) com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId else null,
-                    refreshToken = if (television) token.refreshToken else null,
-                    tokenExpiresAt = if (television) token.expiresAt else null,
-                )
-                if (television) authenticationApi.validateDropsAccess(acceptedSession)
-                ensureCurrentAuthentication(authGeneration)
-                runtimeCommands.send(RuntimeCommand.AuthenticationSucceeded(authGeneration, acceptedSession))
                 return
             }
+
             ensureCurrentAuthentication(authGeneration)
-            updateSnapshot(RuntimePhase.Error, "Twitch device code expired") {
-                it.copy(
-                    account = LoginSession(LoginState.LoginRequired, "Device code expired", method = if (television) "android_tv" else "device"),
-                    error = "Twitch device code expired. Start login again.",
-                )
+            updateSnapshot(RuntimePhase.Authenticating, "Validating Twitch login") {
+                it.copy(account = LoginSession(LoginState.Verifying, "Checking your Twitch account", method = it.account.method),
+                    progressSummary = "Twitch approved the code. Verifying account access.", error = null)
             }
+            // The code has been exchanged. Its deadline no longer describes the issued TV token.
+            val deadline = if (television) minOf(token.expiresAt ?: Instant.MAX, now().plusSeconds(120))
+                else activeAuthorization.expiresAt
+            val session = withTimeoutOrNull(Duration.between(now(), deadline).toMillis().coerceAtLeast(0)) {
+                verifyDeviceToken(authenticationApi, token, deviceId, authGeneration, television, deadline)
+            } ?: error("Twitch approved the code, but account verification timed out. Request a new code to reconnect.")
+            ensureCurrentAuthentication(authGeneration)
+            runtimeCommands.send(RuntimeCommand.AuthenticationSucceeded(authGeneration, session))
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -883,6 +813,97 @@ class LocalMinerRuntime(
             }
         }
     }
+
+    private suspend fun pollForDeviceToken(
+        api: TwitchApi, authorization: DeviceAuthorization, deviceId: String, generation: Long,
+    ): TokenResponse? {
+        var interval = Duration.ofSeconds(authorization.intervalSeconds.toLong())
+        var wait = interval
+        var failures = 0
+        while (now() < authorization.expiresAt) {
+            delay(minOf(wait, Duration.between(now(), authorization.expiresAt)).toMillis().coerceAtLeast(0))
+            ensureCurrentAuthentication(generation)
+            if (!awaitUsableNetworkBefore(authorization.expiresAt) || now() >= authorization.expiresAt) break
+            ensureCurrentAuthentication(generation)
+            val result = try {
+                api.pollDeviceToken(authorization.deviceCode, deviceId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: DeviceAuthorizationException) {
+                throw error
+            } catch (error: Exception) {
+                ensureCurrentAuthentication(generation)
+                wait = maxOf(interval, deviceLoginRetryDelay(++failures, error))
+                updateSnapshot(RuntimePhase.Authenticating, "Waiting for Twitch activation") {
+                    it.copy(error = "Twitch activation check was interrupted. Retrying in ${wait.runtimeLabel()}.")
+                }
+                continue
+            }
+            ensureCurrentAuthentication(generation)
+            failures = 0
+            when (result) {
+                is DeviceTokenPollResult.Authorized -> return result.token
+                DeviceTokenPollResult.SlowDown -> interval = interval.plusSeconds(5)
+                DeviceTokenPollResult.AuthorizationPending -> Unit
+            }
+            wait = interval
+            if (_snapshot.value.error != null) updateSnapshot(RuntimePhase.Authenticating, "Waiting for Twitch activation") {
+                it.copy(error = null)
+            }
+        }
+        return null
+    }
+
+    private suspend fun verifyDeviceToken(
+        api: TwitchApi, token: TokenResponse, deviceId: String, generation: Long, television: Boolean, deadline: Instant,
+    ): StoredTwitchSession {
+        var candidate: StoredTwitchSession? = null
+        var failures = 0
+        while (now() < deadline) {
+            ensureCurrentAuthentication(generation)
+            if (!awaitUsableNetworkBefore(deadline)) break
+            ensureCurrentAuthentication(generation)
+            try {
+                if (candidate == null) {
+                    val identity = api.validateAccessToken(token.accessToken)
+                    ensureCurrentAuthentication(generation)
+                    check(!television || identity.clientId == TwitchTvClientId) {
+                        "Twitch approved a different client. Request a new TV code or use browser login."
+                    }
+                    candidate = StoredTwitchSession(
+                        accessToken = token.accessToken, userId = identity.userId, deviceId = deviceId,
+                        username = identity.username, savedAt = now(), clientId = if (television) TwitchTvClientId else null,
+                        refreshToken = if (television) token.refreshToken else null,
+                        tokenExpiresAt = if (television) token.expiresAt else null,
+                    )
+                }
+                if (television) api.validateTvAccountInventory(candidate)
+                ensureCurrentAuthentication(generation)
+                if (now() >= deadline) break
+                return candidate
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                ensureCurrentAuthentication(generation)
+                if (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken) throw error
+                if (television && !isTransientDeviceFailure(error)) throw error
+                val wait = deviceLoginRetryDelay(++failures, error)
+                if (now().plus(wait) >= deadline) break
+                updateSnapshot(RuntimePhase.Authenticating, "Validating Twitch login") {
+                    it.copy(account = it.account.copy(statusText = "Twitch is temporarily unavailable. Retrying verification in ${wait.runtimeLabel()}"))
+                }
+                delay(wait.toMillis())
+            }
+        }
+        error("Twitch approved the code, but account verification could not finish in time. Request a new code to reconnect.")
+    }
+
+    private fun deviceLoginRetryDelay(failures: Int, error: Throwable): Duration =
+        maxOf(RuntimeRetryBackoff.delayFor(failures), Duration.ofSeconds((error as? TwitchApiException)?.retryAfterSeconds ?: 0))
+
+    private fun isTransientDeviceFailure(error: Throwable): Boolean =
+        error is java.io.IOException || (error is TwitchApiException &&
+            (error.type == TwitchApiErrorType.Network || error.httpStatus == 408 || error.httpStatus == 429 || error.httpStatus in 500..599))
 
     fun startMining() {
         enqueueCoalesced(RuntimeCommand.StartMining(persistIntent = true))
@@ -919,6 +940,7 @@ class LocalMinerRuntime(
 
     private suspend fun scheduleBrowserRenewal(session: StoredTwitchSession) {
         browserRenewalJob?.cancel(); browserRenewalJob = null
+        tvRenewal = null
         if (session.capabilities.renewal == "refresh_token") { scheduleTvRenewal(session); return }
         val context = session.browserContext ?: return
         val cookie = context.sdkCookie
@@ -1026,14 +1048,24 @@ class LocalMinerRuntime(
         appendActivity(RuntimePhase.Idle, if (pause) "Browser proof expired" else "Browser renewal needs attention", notice.message)
     }
 
+    private class TvRenewalRequest(val generation: Long) {
+        val wake = CompletableDeferred<Unit>()
+        @Volatile var reconnectRequired = false
+    }
+
     private fun scheduleTvRenewal(session: StoredTwitchSession) {
         if (shuttingDown || session.refreshToken == null) return
-        // No advertised deadline is not an expired token. Authoritative validation failure
-        // still schedules recovery with an explicit deadline through handleExpiredSession.
-        val expiresAt = session.tokenExpiresAt ?: return
         val generation = sessionGeneration
+        val request = TvRenewalRequest(generation)
+        tvRenewal = request
         browserRenewalJob = scope.launch(RuntimeOperationGuard { generation == sessionGeneration && !shuttingDown }) {
-            delay(Duration.between(now(), expiresAt.minusSeconds(300)).toMillis().coerceAtLeast(1000))
+            // An early validation 401 wakes the scheduled rotation, including an undated session.
+            // A later 401 can only signal this same operation, even after an ambiguous exchange.
+            val expiresAt = session.tokenExpiresAt
+            if (expiresAt == null) request.wake.await()
+            else withTimeoutOrNull(Duration.between(now(), expiresAt.minusSeconds(300)).toMillis().coerceAtLeast(1000)) {
+                request.wake.await()
+            }
             // A successful rotation is held while validation/storage retry; never spend its predecessor again.
             val candidate = try {
                 var rotated: StoredTwitchSession? = null
@@ -1051,10 +1083,7 @@ class LocalMinerRuntime(
             catch (error: CancellationException) { throw error }
             catch (_: Throwable) {
                 ensureCurrentOperation()
-                updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) {
-                    it.copy(account = it.account.copy(statusText = "TV renewal needs reconnection; use a new TV code or browser login"),
-                        error = "Experimental TV renewal was inconclusive. Reconnect TV or browser login; credentials preserved. A possibly consumed refresh token is not replayed.")
-                }
+                tvRenewalNeedsLogin(request, "Twitch could not confirm the TV renewal. Reconnect with a new TV code or browser login.")
                 return@launch
             }
             var retry = 15_000L
@@ -1070,15 +1099,26 @@ class LocalMinerRuntime(
                 } catch (error: CancellationException) { throw error }
                 catch (error: Throwable) {
                     ensureCurrentOperation()
+                    if (candidate.tokenExpiresAt?.isAfter(now()) == false ||
+                        (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken)) {
+                        tvRenewalNeedsLogin(request, "The renewed TV sign-in expired. Request a new TV code or use browser login.")
+                        return@launch
+                    }
                     updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) { it.copy(
-                        account = it.account.copy(statusText = if (candidate.tokenExpiresAt?.isAfter(now()) == false)
-                            "TV renewal candidate expired; request a new TV code or use browser login" else "TV renewal validation pending; retrying with credentials preserved"),
+                        account = it.account.copy(statusText = "TV renewal validation pending; retrying with credentials preserved"),
                         error =
                         "TV rotation validation/storage failed: ${app.twitchdockdrops.security.SafeText.diagnostic(error.message ?: "unavailable")}. Existing credentials preserved.") }
-                    if (candidate.tokenExpiresAt?.isAfter(now()) == false) return@launch
                     delay(retry); retry = (retry * 2).coerceAtMost(300_000)
                 }
             }
+        }
+    }
+
+    private suspend fun tvRenewalNeedsLogin(request: TvRenewalRequest, message: String) {
+        request.reconnectRequired = true
+        updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) {
+            val state = if (it.account.state == LoginState.Renewing) LoginState.Expired else it.account.state
+            it.copy(account = it.account.copy(state = state, statusText = "TV renewal needs reconnection"), error = message)
         }
     }
 
@@ -1090,6 +1130,7 @@ class LocalMinerRuntime(
         // Storage failure leaves the current session and mining work intact; the issuer retries.
         try {
             command.session.browserContext?.requireFresh(now())
+            check(command.session.tokenExpiresAt?.isAfter(now()) != false)
             secureSessionStore.saveTwitchSession(command.session)
         } catch (_: Throwable) {
             command.completed.completeExceptionally(IllegalStateException(
@@ -2587,6 +2628,7 @@ class LocalMinerRuntime(
                 inventoryComplete = !loaded.isPartial,
                 inventoryStatus = loaded.diagnostics.joinToString("; ").take(768).ifBlank { null },
                 catalogUpdatedAt = loaded.catalogUpdatedAt,
+                rewardCatalogUpdatedAt = loaded.rewardCatalogUpdatedAt,
             )
         }
         val warning = loaded.diagnostics.takeIf(List<String>::isNotEmpty)?.let { diagnostics ->

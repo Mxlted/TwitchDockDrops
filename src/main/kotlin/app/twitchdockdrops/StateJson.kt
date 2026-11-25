@@ -98,6 +98,7 @@ private fun RuntimeSnapshot.toJson(settings: AppSettings, now: Instant): JsonObj
     put("inventoryComplete", inventoryComplete)
     putNullable("inventoryStatus", inventoryStatus?.let { SafeText.diagnostic(it) })
     putInstant("catalogUpdatedAt", catalogUpdatedAt)
+    putInstant("rewardCatalogUpdatedAt", rewardCatalogUpdatedAt)
     put("progressStatus", progressStatus)
     putNullable("progressStatusDetail", progressStatusDetail?.let { SafeText.diagnostic(it) })
     put("rewardCampaigns", rewardCampaigns.toJsonArray { campaign ->
@@ -167,6 +168,7 @@ private fun Campaign.toJson(settings: AppSettings, now: Instant, nextDropId: Str
     put("linked", linked)
     put("linkStatusKnown", linkStatusKnown)
     put("publicCatalog", publicCatalog)
+    putNullable("discoverySource", tvSource?.wireName)
     put("accountStateUsable", accountStateUsable)
     put("active", active)
     put("upcoming", upcoming)

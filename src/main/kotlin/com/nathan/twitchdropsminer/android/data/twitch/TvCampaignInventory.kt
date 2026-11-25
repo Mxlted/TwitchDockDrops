@@ -1,6 +1,7 @@
 package com.nathan.twitchdropsminer.android.data.twitch
 
 import com.nathan.twitchdropsminer.android.data.model.Campaign
+import com.nathan.twitchdropsminer.android.data.model.TvCampaignSource
 import java.time.Instant
 import kotlinx.serialization.json.*
 
@@ -114,7 +115,7 @@ internal fun parseTvAccountInventory(response: JsonObject): TvAccountInventory {
             val mapped = TwitchCampaignMapper.mapCampaign(JsonObject(metadata + ("timeBasedDrops" to JsonArray(validatedDrops))), awardMap)
             require(mapped.diagnostics.isEmpty())
             requireNotNull(mapped.campaign).let { value -> value.copy(
-                publicCatalog = true, linked = linked == true, linkStatusKnown = linked != null,
+                publicCatalog = true, tvSource = TvCampaignSource.AccountInventory, linked = linked == true, linkStatusKnown = linked != null,
                 drops = value.drops.map { drop ->
                     val state = dropRecords.getValue(drop.id).jsonObject["self"] as? JsonObject
                     drop.copy(progressKnown = state != null || drop.isClaimed,
@@ -146,18 +147,18 @@ internal fun mergeTvSources(account: TvAccountInventory, catalog: PublicCatalogR
     val accountById = account.campaigns.associateBy { it.id }
     val campaigns = catalog.campaigns.filterNot { it.id in account.rejectedIds }.map { metadata ->
         val owned = accountById[metadata.id]
-        if (owned != null) {
-            // Twitch owns overlapping state. Catalog-only rewards carry no account assumptions.
-            val drops = owned.drops + metadata.drops.filterNot { candidate -> owned.drops.any { it.id == candidate.id } }
-            owned.copy(drops = drops, totalDrops = drops.size)
-        } else metadata.copy(drops = metadata.drops.map { drop ->
+        val ownedIds = owned?.drops.orEmpty().mapTo(mutableSetOf()) { it.id }
+        val discovered = metadata.drops.filterNot { it.id in ownedIds }.map { drop ->
             val claimed = drop.rewards.isNotEmpty() && drop.rewards.all { reward ->
                 val time = account.awards[reward.id]
                 time != null && drop.startsAt != null && drop.endsAt != null && time >= drop.startsAt && time < drop.endsAt
             }
             drop.copy(isClaimed = claimed, currentMinutes = if (claimed) drop.requiredMinutes else 0,
                 progressKnown = claimed, claimEvidenceKnown = claimed)
-        }).let { it.copy(claimedDrops = it.drops.count { drop -> drop.isClaimed }) }
+        }
+        val drops = owned?.drops.orEmpty() + discovered
+        (owned ?: metadata).copy(drops = drops, totalDrops = drops.size, claimedDrops = drops.count { it.isClaimed },
+            tvParticipantHints = metadata.tvParticipantHints)
     }
     return CampaignInventory((campaigns + account.campaigns).distinctBy { it.id },
         diagnostics = account.diagnostics + listOfNotNull(catalog.problem), publicCatalog = true,
@@ -188,7 +189,8 @@ internal fun retainTvInventory(previous: List<Campaign>, loaded: CampaignInvento
         it.id !in ids && it.endsAt?.isAfter(now) == true
     }.map { campaign -> campaign.copy(
         linked = false, linkStatusKnown = false,
-        accountStateUsable = campaign.id !in loaded.rejectedAccountIds,
+        tvSource = TvCampaignSource.Retained,
+        accountStateUsable = campaign.accountStateUsable && campaign.id !in loaded.rejectedAccountIds,
         drops = campaign.drops.map { it.copy(canClaim = false, claimId = null,
             progressKnown = it.isClaimed, claimEvidenceKnown = it.isClaimed,
             eligibleByFilter = it.eligibleByFilter && campaign.id !in loaded.rejectedAccountIds) },

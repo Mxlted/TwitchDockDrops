@@ -106,6 +106,20 @@ class TwitchDeviceAuthorizationTest {
     }
 
     @Test
+    fun `device polling uses the standard default and respects longer server intervals`() {
+        withClient { server, client ->
+            for (interval in listOf(null, 90)) {
+                val field = interval?.let { ",\"interval\":$it" }.orEmpty()
+                server.enqueue(json("""{"device_code":"secret","user_code":"CODE","verification_uri":"${server.url("/activate")}","expires_in":600$field}"""))
+                assertEquals(interval ?: 5, runBlocking { client.requestDeviceCode("device") }.intervalSeconds)
+            }
+            server.enqueue(json("throttle", 429).setHeader("Retry-After", "120"))
+            val failure = assertFailsWith<TwitchApiException> { runBlocking { client.pollDeviceToken("secret", "device") } }
+            assertEquals(120L, failure.retryAfterSeconds)
+        }
+    }
+
+    @Test
     fun `device response requires nonblank fields and a trusted activation URL`() {
         withClient { server, client ->
             server.enqueue(

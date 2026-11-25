@@ -3,6 +3,50 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Experimental TV sign-in and campaign coverage - 2026-11-25
+
+The packaged JVM client read **96 timed campaigns across 77 games and two open reward promotions**
+from the anonymous feeds on November 25 at 13:38 EST. Nine timed campaigns in the comparison scan
+exceeded the previous 100-participant limit. The largest listed 638 channels. With that limit, the
+parser accepted 87 of 96. With the revised limit it accepted all 96.
+
+- TV discovery follows SunkwiBOT's current anonymous routes. The public feeds have independent
+  five-minute caches, cooldowns and ETags. A promotions outage leaves timed discovery available.
+  Campaigns can contain up to 2,000 participants. Recent public hints can move matching participants
+  into the 100-channel check window. Twitch still verifies each selected channel.
+  [Provider schema and limits](https://github.com/SunkwiBOT/twitch-drops-api/blob/99278b16794aa85d813d7fc757633d375f0c2e89/README.md)
+- The comparisons covered ohne-b v2.5.1's account inventory and public catalog merge, and rangermix
+  v2.7.1's browser login workflow. Rangermix documented a TV session returning only a previously
+  started campaign. This project uses public metadata for broader discovery and Twitch account
+  evidence for linkage, progress and claims.
+  [ohne-b inventory](https://github.com/ohne-b/twitch-drops-miner/blob/271c444df298045405ff7bf9cd0a44ece4a0a486/crates/core/src/twitch/inventory.rs) ·
+  [rangermix release](https://github.com/rangermix/TwitchDropsMiner/releases/tag/v2.7.1) ·
+  [TV inventory report](https://github.com/rangermix/TwitchDropsMiner/issues/112)
+- An approved code clears immediately. Account and inventory verification can recover from a
+  temporary failure even when the code has expired. Scheduled renewal and an early expiry signal
+  share one rotation. The regression for expiry during candidate verification failed on the
+  previous implementation. A lost refresh reply now keeps subsequent inventory checks from
+  spending the same grant again in that session. The transport treats each OAuth POST as single-use.
+  [Twitch device authorization](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow) ·
+  [OAuth device polling](https://www.rfc-editor.org/rfc/rfc8628.html#section-3.5)
+- **In my inventory** and **Catalog discoveries** distinguish account campaigns from additional
+  public listings. Open Reward Campaigns shows public promotions and their scan time. Grant
+  counts remain account-specific. An additional catalog drop in an account campaign can show a
+  confirmed award when every benefit matches Twitch's history inside its earning window.
+
+Gradle 9.5.1 and JDK 21 completed `clean test installDist --offline`. All **334 JVM tests** passed
+across 33 suites. The Node suite passed **65 tests**, with two POSIX-only cases skipped on Windows.
+Syntax checks passed for the dashboard and both changed test scripts. All **28 Playwright cases**
+passed across desktop and mobile in dark and light themes, including keyboard focus during a state
+update and automated accessibility checks. All 103 Docker upload files matched their sources by
+SHA-256. Base and browser-enabled Compose configurations validated from the bundle with defaults
+and with `.env.example`.
+
+Verification used the anonymous public feeds and disposable local fixtures. The operator's remaining
+checks are fresh TV activation, account inventory and linkage, real earning, restricted-channel
+failover, claiming, and renewal across a natural expiry and restart. Docker Desktop's Linux engine was
+offline, so container image startup remains unverified.
+
 ## Claim deferrals, Up next rewards, and repeat grants - 2026-11-24
 
 - Completed game rewards stay visible while Twitch reports the account is unlinked. Waiting creates
@@ -600,6 +644,8 @@ Remaining live/manual verification:
 - [x] Compact Overview/Settings account card shows the signed-in username, ID, and sign-in method
 - [x] Public username survives encrypted-session restore, with legacy ID fallback and guarded enrichment
 - [x] Device polling accepts Twitch message-based replies and keeps transient HTTP failures retryable
+- [x] Approved TV codes have a separate verification deadline and TV rotation coalesces expiry signals
+- [x] TV discovery supports large participant lists, account/catalog filters and public reward listings
 - [x] OAuth validation checks client/account identity and preserves credentials on inconclusive rejection
 - [x] Pure GraphQL authentication/integrity errors trigger validation without replaying claims
 - [x] Special Events/IRL ACL participants can earn across categories through discovery and live rechecks

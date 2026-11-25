@@ -12,7 +12,7 @@ enum class SessionCapabilities(
     val renewal: String,
 ) {
     Browser("browser", TwitchWebClientId, false, true, "browser"),
-    AndroidTv("android_tv", TwitchTvClientId, true, false, "refresh_token"),
+    AndroidTv("android_tv", TwitchTvClientId, true, true, "refresh_token"),
     LegacyDevice("device", TwitchClientId, false, true, "reconnect");
 
     val requiresClaimEvidence: Boolean get() = this == AndroidTv

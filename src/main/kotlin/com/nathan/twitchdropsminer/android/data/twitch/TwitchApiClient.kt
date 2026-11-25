@@ -19,6 +19,7 @@ import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
@@ -47,10 +48,12 @@ import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.ResponseBody
+import okio.BufferedSink
 
 internal const val TwitchTvClientId = "ue6666qo983tsx6so1t0vnawi233wa"
 private const val TwitchTvOrigin = "https://android.tv.twitch.tv"
@@ -142,6 +145,8 @@ class TwitchApiException(
     val type: TwitchApiErrorType,
     message: String,
     cause: Throwable? = null,
+    val httpStatus: Int? = null,
+    val retryAfterSeconds: Long? = null,
 ) : IllegalStateException(message, cause)
 
 data class CampaignInventory(
@@ -153,6 +158,7 @@ data class CampaignInventory(
     val publicCatalog: Boolean = false,
     val catalogUpdatedAt: Instant? = null,
     val rejectedAccountIds: Set<String> = emptySet(),
+    val rewardCatalogUpdatedAt: Instant? = null,
 ) {
     val isPartial: Boolean
         get() = diagnostics.isNotEmpty()
@@ -163,6 +169,7 @@ interface TwitchApi {
     suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult
     suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession = error("TV renewal unavailable.")
     suspend fun validateDropsAccess(session: StoredTwitchSession) { error("Direct Drops validation unavailable.") }
+    suspend fun validateTvAccountInventory(session: StoredTwitchSession) { error("TV account inventory unavailable.") }
     suspend fun validateAccessToken(accessToken: String): ValidatedToken
     suspend fun validateSession(session: StoredTwitchSession): ValidatedToken = validateAccessToken(session.accessToken)
     suspend fun validateBrowserContext(context: BrowserSessionContext): StoredTwitchSession =
@@ -354,12 +361,12 @@ class TwitchApiClient(
             val request = Request.Builder()
                 .url(oauthUrl.newBuilder().addPathSegments("oauth2/device").build())
                 .headers(baseHeaders(deviceId))
-                .post(body)
+                .post(body.forDeviceGrant())
                 .build()
 
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).readCancellable { response ->
                 if (!response.isSuccessful) {
-                    if (response.code in 400..499 && response.code != 429) {
+                    if (response.code in 400..499 && response.code != 408 && response.code != 429) {
                         throw DeviceAuthorizationException(
                             "device_authorization_rejected",
                             "Twitch device login was rejected (HTTP ${response.code}). Twitch may no longer support " +
@@ -367,7 +374,8 @@ class TwitchApiClient(
                         )
                     }
                     throw TwitchApiException(TwitchApiErrorType.Http,
-                        "Twitch device login temporarily failed (HTTP ${response.code}).")
+                        "Twitch device login temporarily failed (HTTP ${response.code}).",
+                        httpStatus = response.code, retryAfterSeconds = response.retryAfterSeconds())
                 }
                 val root = response.body.readOAuthObject("device login")
                 val expiresIn = root["expires_in"].asIntOrNull()
@@ -383,8 +391,8 @@ class TwitchApiClient(
                     userCode = userCode,
                     verificationUri = verificationUri,
                     expiresAt = Instant.now().plusSeconds(expiresIn.toLong()),
-                    intervalSeconds = root["interval"].asIntOrNull()
-                        ?.takeIf { it in 1..60 }
+                    intervalSeconds = if ("interval" !in root) 5 else root["interval"].asIntOrNull()
+                        ?.takeIf { it in 1..86_400 }
                         ?: throw IllegalStateException("Twitch device login returned an invalid polling interval."),
                 )
             }
@@ -400,21 +408,22 @@ class TwitchApiClient(
             val request = Request.Builder()
                 .url(oauthUrl.newBuilder().addPathSegments("oauth2/token").build())
                 .headers(baseHeaders(deviceId))
-                .post(body)
+                .post(body.forDeviceGrant())
                 .build()
 
-            okHttpClient.newCall(request).execute().use { response ->
+            okHttpClient.newCall(request).readCancellable { response ->
                 // Gate transient HTTP failures before parsing proxy HTML or an OAuth-shaped body.
-                if (response.code == 429 || response.code >= 500) {
+                if (response.code == 408 || response.code == 429 || response.code >= 500) {
                     throw TwitchApiException(
                         TwitchApiErrorType.Http,
                         "Twitch token polling temporarily failed (HTTP ${response.code}).",
+                        httpStatus = response.code, retryAfterSeconds = response.retryAfterSeconds(),
                     )
                 }
                 if (response.isSuccessful) {
                     // A successful exchange may consume the code even when its reply is unusable.
                     // Never send the runtime back to polling that same code after a parse failure.
-                    return@withContext try {
+                    return@readCancellable try {
                         val root = response.body.readOAuthObject("token polling")
                         DeviceTokenPollResult.Authorized(
                             if (deviceClientId == TwitchTvClientId) root.tvTokenResponse()
@@ -472,9 +481,7 @@ class TwitchApiClient(
     override suspend fun validateDropsAccess(session: StoredTwitchSession) {
         validateSession(session)
         if (sessionClientId(session) == TwitchTvClientId) {
-            val account = fetchTvAccountInventory(session)
-            if (!account.usableForLogin) throw IllegalStateException(
-                "Twitch inventory has no usable campaign records; TV credentials preserved. " + account.diagnostics.joinToString(" "))
+            validateTvAccountInventory(session)
             return
         }
         val inventory = gql(session, TwitchOperation.Inventory.request())
@@ -486,15 +493,22 @@ class TwitchApiClient(
         }
     }
 
+    override suspend fun validateTvAccountInventory(session: StoredTwitchSession) {
+        require(sessionClientId(session) == TwitchTvClientId)
+        val account = fetchTvAccountInventory(session)
+        if (!account.usableForLogin) throw IllegalStateException(
+            "Twitch inventory has no usable campaign records; TV credentials preserved. " + account.diagnostics.joinToString(" "))
+    }
+
     override suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession = withContext(Dispatchers.IO) {
         require(sessionClientId(session) == TwitchTvClientId && session.browserContext == null)
         val refresh = requireNotNull(session.refreshToken)
         val request = Request.Builder().url(oauthUrl.newBuilder().addPathSegments("oauth2/token").build())
             .header("Origin", TwitchTvOrigin).header("User-Agent", TwitchTvAgent)
             .post(FormBody.Builder().add("client_id", TwitchTvClientId).add("grant_type", "refresh_token")
-                .add("refresh_token", refresh).build()).build()
-        okHttpClient.newCall(request).execute().use { response ->
-            if (response.code == 429) throw TvRefreshThrottledException(response.header("Retry-After")?.toLongOrNull()?.coerceIn(1, 60) ?: 15)
+                .add("refresh_token", refresh).build().forDeviceGrant()).build()
+        okHttpClient.newCall(request).readCancellable { response ->
+            if (response.code == 429) throw TvRefreshThrottledException(response.retryAfterSeconds()?.coerceAtLeast(1) ?: 15)
             if (!response.isSuccessful) throw IllegalStateException("TV token renewal failed; saved credentials preserved. Reconnect if this persists.")
             val token = response.body.readOAuthObject("TV renewal").tvTokenResponse()
             session.copy(accessToken = token.accessToken, refreshToken = token.refreshToken,
@@ -525,9 +539,9 @@ class TwitchApiClient(
                 .header("Authorization", "OAuth $accessToken")
                 .get()
                 .build()
-            val (status, root) = try {
+            val (status, root, retryAfter) = try {
                 okHttpClient.newCall(request).readCancellable {
-                    it.code to if (it.isSuccessful) it.body.readOAuthObject("session validation") else null
+                    Triple(it.code, if (it.isSuccessful) it.body.readOAuthObject("session validation") else null, it.retryAfterSeconds())
                 }
             } catch (error: IOException) {
                 throw TwitchApiException(
@@ -546,6 +560,7 @@ class TwitchApiClient(
                     throw TwitchApiException(
                         TwitchApiErrorType.Http,
                         "Twitch session validation failed: HTTP $status.",
+                        httpStatus = status, retryAfterSeconds = retryAfter,
                     )
                 }
                 val clientId = root!!["client_id"].asRequiredNonBlank("client_id")
@@ -576,8 +591,13 @@ class TwitchApiClient(
     override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
         if (sessionClientId(session) == TwitchTvClientId) {
             val account = fetchTvAccountInventory(session)
-            val catalog = publicCatalogClient.fetch()
-            return mergeTvSources(account, catalog)
+            return coroutineScope {
+                val rewards = async { publicCatalogClient.fetchRewards() }
+                val timed = mergeTvSources(account, publicCatalogClient.fetch())
+                val promotions = rewards.await()
+                timed.copy(rewardCampaigns = promotions.campaigns, rewardCampaignsAvailable = promotions.problem == null,
+                    rewardCatalogUpdatedAt = promotions.updatedAt)
+            }
         }
         val inventoryResponse = gql(session, TwitchOperation.Inventory.request())
         val upstreamDiagnostics = inventoryResponse.graphQlDiagnostics("Inventory")
@@ -652,7 +672,8 @@ class TwitchApiClient(
         val response = try { gql(session, TwitchOperation.TvInventory.request()) }
         catch (error: CancellationException) { throw error }
         catch (error: TwitchApiException) {
-            throw TwitchApiException(error.type, "Twitch inventory request failed; TV credentials preserved.")
+            throw TwitchApiException(error.type, "Twitch inventory request failed; TV credentials preserved.",
+                httpStatus = error.httpStatus, retryAfterSeconds = error.retryAfterSeconds)
         }
         return parseTvAccountInventory(response)
     }
@@ -747,7 +768,11 @@ class TwitchApiClient(
         limit: Int,
         followedChannels: List<Channel>,
     ): List<Channel> {
-        val allowed = campaign.allowedChannels.distinctBy { it.login.lowercase() }.take(MaxAclChannelChecks)
+        val participants = campaign.allowedChannels.distinctBy { it.login.lowercase() }
+        val hints = campaign.tvParticipantHints?.takeIf { it.recent(Instant.now()) }
+        val allowed = if (participants.size > MaxAclChannelChecks && hints != null) {
+            participants.sortedByDescending { hints.loginsById[it.id].equals(it.login, ignoreCase = true) }
+        } else participants
         val followedById = followedChannels.associateBy { it.id }
         fun isFollowed(channel: Channel) = followedById[channel.id]?.login.equals(channel.login, ignoreCase = true)
         suspend fun checkParticipants(entries: List<Channel>) = entries.mapConcurrent(MaxConcurrentTwitchLookups) { entry ->
@@ -761,13 +786,14 @@ class TwitchApiClient(
 
         val pageSize = limit.coerceIn(1, MaxAclChannelChecks)
         var pageFailure: Throwable? = null
-        for ((index, page) in allowed.chunked(pageSize).withIndex()) {
+        val candidates = allowed.take(MaxAclChannelChecks)
+        for ((index, page) in candidates.chunked(pageSize).withIndex()) {
             val attempts = checkParticipants(page)
             val primary = attempts.mapNotNull { it.getOrNullUnlessInvalidToken() }
             if (primary.isNotEmpty()) {
                 // Keep the ordinary eligible page. Later followed participants may compete for
                 // matching rewards, but cannot displace channels before the selector sees them.
-                val remainingFollows = allowed.drop((index + 1) * pageSize).filter(::isFollowed)
+                val remainingFollows = candidates.drop((index + 1) * pageSize).filter(::isFollowed)
                 if (remainingFollows.isEmpty()) return primary
                 val extra = withTimeoutOrNull(10_000) {
                     checkParticipants(remainingFollows).mapNotNull { it.getOrNullUnlessInvalidToken() }
@@ -1042,13 +1068,13 @@ class TwitchApiClient(
             .headers(sessionHeaders(session, graphql = true))
             .post(payload.toString().toRequestBody(JsonMediaType))
             .build()
-        val (status, body) = try {
+        val (status, body, retryAfter) = try {
             val call = okHttpClient.newCall(request)
             if (watchRequest) call.timeout().timeout(5, java.util.concurrent.TimeUnit.SECONDS)
             call.readCancellable { response ->
-                response.code to if (response.isSuccessful) {
+                Triple(response.code, if (response.isSuccessful) {
                     response.body.readBoundedString(MaxGraphQlResponseBytes, "GraphQL")
-                } else ""
+                } else "", response.retryAfterSeconds())
             }
         } catch (error: IOException) {
             throw TwitchApiException(
@@ -1064,6 +1090,7 @@ class TwitchApiClient(
                 throw TwitchApiException(
                     TwitchApiErrorType.Http,
                     "Twitch GraphQL failed: HTTP $status",
+                    httpStatus = status, retryAfterSeconds = retryAfter,
                 )
             }
             val root = runCatching { json.parseToJsonElement(body) }.getOrElse { error ->
@@ -1613,6 +1640,14 @@ private fun JsonElement?.asObjectOrNull(): JsonObject? = this as? JsonObject
 
 private fun JsonElement?.asArray(): List<JsonElement> =
     (this as? JsonArray)?.toList() ?: emptyList()
+
+// OAuth grants can be consumed even if the reply is lost. Keep retries with the runtime.
+private fun FormBody.forDeviceGrant(): RequestBody = object : RequestBody() {
+    override fun isOneShot() = true
+    override fun contentType() = this@forDeviceGrant.contentType()
+    override fun contentLength() = this@forDeviceGrant.contentLength()
+    override fun writeTo(sink: BufferedSink) = this@forDeviceGrant.writeTo(sink)
+}
 
 private fun JsonObject.tvTokenResponse(): TokenResponse {
     val expiry = this["expires_in"]

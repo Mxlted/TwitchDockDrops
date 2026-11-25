@@ -32,6 +32,42 @@ async function navigate(page, view) {
   await expect(page.locator('#app')).toHaveAttribute('aria-busy', 'false');
 }
 
+test('TV approval and campaign sources remain accessible across live updates', async ({page}) => {
+  await page.goto('/?preview=active');
+  await page.evaluate(() => {
+    ui.data.snapshot.account = {authenticated:false, method:'android_tv', state:'verifying', statusText:'Checking your Twitch account'};
+    ui.data.snapshot.phase = 'authenticating';
+    render();
+  });
+  await expect(page.getByRole('heading', {name:'Twitch approved your code.'})).toBeVisible();
+  await expect(page.getByRole('button', {name:'Request a new TV code'})).toHaveCount(0);
+  await page.evaluate(() => {
+    ui.data = previewState();
+    const snap = ui.data.snapshot;
+    snap.account.method = 'android_tv';
+    snap.account.capabilities = {discovery:'twitch_public_catalog', openRewardCampaigns:true};
+    snap.inventoryComplete = true;
+    snap.catalogUpdatedAt = snap.rewardCatalogUpdatedAt = new Date().toISOString();
+    snap.campaigns.forEach((c, i) => { c.discoverySource = i === 0 ? 'account_inventory' : 'public_catalog'; });
+    showView('campaigns');
+  });
+  const account = page.getByRole('button', {name:'In my inventory', exact:true});
+  await account.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.campaign-row')).toHaveCount(1);
+  await page.evaluate(() => { ui.data.snapshot.inventoryStatus = 'Synthetic partial inventory.'; render(); });
+  await expect(account).toBeFocused();
+  const catalog = page.getByRole('button', {name:'Catalog discoveries'});
+  await catalog.click();
+  await expect(catalog).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.campaign-row').first()).toContainText('Public catalog');
+  await expect(page.locator('.reward-panel')).toContainText('Public listings from SunkwiBOT');
+  await expect(page.locator('.reward-panel')).not.toContainText('Times earned');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  const scan = await new AxeBuilder({page}).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
+  expect(scan.violations.map(v => v.id)).toEqual([]);
+});
+
 test('navigation, reward reasons, themes, layouts and automatic accessibility', async ({page}, info) => {
   await page.goto('/?preview=active');
   await expect(page.locator('html')).toHaveAttribute('data-theme', info.project.metadata.theme);
@@ -54,7 +90,7 @@ test('logged-out experimental login choice and keyboard dialog cancellation', as
   await page.goto('/');
   await page.getByRole('button', {name:'Connect Twitch', exact:true}).click();
   await expect(page.getByRole('button', {name:'Try experimental TV login'})).toBeVisible();
-  await expect(page.getByText(/OAuth success alone/)).toBeVisible();
+  await expect(page.getByText(/Earning and unattended renewal are experimental/)).toBeVisible();
   // Never activate any login method.
   await navigate(page, 'settings');
   await page.getByRole('button', {name:'Reset settings', exact:true}).click();

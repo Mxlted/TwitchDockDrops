@@ -26,14 +26,18 @@ class PublicCatalogTest {
         "benefitEdges":[{"benefit":{"id":"benefit","name":"Item","distributionType":"BADGE"}}]
         ${minutes?.let { ",\"self\":{\"currentMinutesWatched\":$it,\"isClaimed\":false,\"dropInstanceID\":\"private-claim\"}" }.orEmpty()}}]}""").jsonObject
     private fun feed(vararg records: JsonObject, time: Instant = now) = buildJsonObject {
-        put("lastUpdatedAt", time.toString()); put("data", buildJsonArray {
+        put("refreshedAt", time.toString()); put("games", buildJsonArray {
             add(buildJsonObject { put("gameBoxArtURL", "https://example.com/art"); put("rewards", JsonArray(records.toList())) })
         }) }.toString()
     private fun inventory(vararg records: JsonObject) = Json.parseToJsonElement(
         """{"data":{"currentUser":{"inventory":{"dropCampaignsInProgress":${JsonArray(records.toList())},"gameEventDrops":[]}}}}""").jsonObject
     private fun api(twitch: MockWebServer, catalog: MockWebServer, client: OkHttpClient = OkHttpClient()) = TwitchApiClient(client,
         gqlEndpoint = twitch.url("/gql").toString(), oauthBaseUrl = twitch.url("/").toString(),
-        publicCatalogClient = PublicCatalogClient(catalog.url("/catalog").toString()) { now })
+        publicCatalogClient = PublicCatalogClient(catalog.url("/").toString()) { now })
+
+    private fun promotions() = """{"refreshedAt":"$now","campaigns":[{"id":"promo","name":"Promotion",
+        "startsAt":"${now.minusSeconds(600)}","endsAt":"${now.plusSeconds(3600)}",
+        "rewardGroups":[{"id":"group","self":{"grantCount":91},"rewards":[{"name":"Badge"}]}]}]}"""
 
     private fun inventoryProjection(claimed: Boolean = false): JsonObject {
         val original = record(minutes = 12)
@@ -88,6 +92,45 @@ class PublicCatalogTest {
         assertTrue(parsePublicCatalog(feed(inventoryProjection()), now).campaigns.isEmpty())
         val bad = JsonObject(record() + ("allow" to Json.parseToJsonElement("""{"isEnabled":false,"channels":{}}""")))
         assertTrue(parsePublicCatalog(feed(bad), now).campaigns.isEmpty())
+    }
+
+    @Test fun `large participant campaigns keep the exact list and verify recent public hints on Twitch`() = runBlocking {
+        fun restricted(size: Int, readAt: Instant = now) = JsonObject(record() + mapOf(
+            "allow" to buildJsonObject {
+                put("isEnabled", true)
+                put("channels", buildJsonArray { for (id in 1..size) add(buildJsonObject {
+                    put("id", id.toString()); put("name", "channel$id")
+                }) })
+            },
+            "liveChannelsReadAt" to JsonPrimitive(readAt.toString()),
+            "liveChannels" to Json.parseToJsonElement("""[
+                {"id":"999","login":"outsider","dropsEnabled":true},
+                {"id":"1","login":"impostor","dropsEnabled":true},
+                {"id":"638","login":"channel638","dropsEnabled":true}]"""),
+        ))
+        val public = parsePublicCatalog(feed(restricted(638)), now)
+        assertNull(public.problem)
+        val campaign = public.campaigns.single()
+        assertEquals(638, campaign.allowedChannels.size)
+        assertNull(parsePublicCatalog(feed(restricted(638, now.minusSeconds(601))), now).campaigns.single().tvParticipantHints)
+        assertNotNull(parsePublicCatalog(feed(restricted(2001)), now).problem)
+        val overlap = mergeTvSources(parseTvAccountInventory(inventory(restricted(638))), public).campaigns.single()
+        assertEquals(TvCampaignSource.AccountInventory, overlap.tvSource)
+        MockWebServer().use { twitch -> MockWebServer().use { catalog ->
+            twitch.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val login = Json.parseToJsonElement(request.body.readUtf8()).jsonObject.getValue("variables").jsonObject
+                        .getValue("channel").jsonPrimitive.content
+                    if (login != "channel638") return response("""{"data":{"user":null}}""")
+                    return response("""{"data":{"user":{"id":"638","login":"channel638","stream":{"id":"broadcast"},
+                        "broadcastSettings":{"game":{"id":"1","displayName":"Game"}}}}}""")
+                }
+            }
+            val channels = api(twitch, catalog).fetchEligibleChannels(session, overlap, limit = 1)
+            assertEquals("channel638", channels.single().login)
+            assertEquals(1, twitch.requestCount)
+            assertEquals(0, catalog.requestCount)
+        } }
     }
 
     @Test fun `unclaimed drops still require typed progress and malformed account state cannot be filled by catalog`() {
@@ -192,16 +235,31 @@ class PublicCatalogTest {
                 chain.proceed(chain.request().newBuilder().header("X-Private", "private-interceptor").build())
             }.build()
             twitch.enqueue(response(inventory(record(minutes = 12)).toString()))
-            catalog.enqueue(response(feed(record(minutes = 60), record("public", 60))))
+            catalog.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = when (request.path) {
+                    "/api/twitch/drops" -> response(feed(record(minutes = 60), record("public", 60)))
+                    "/api/twitch/rewards" -> response(promotions())
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
             val result = api(twitch, catalog, shared).fetchCampaignInventory(session)
             assertEquals(12, result.campaigns.first { it.id == "campaign" }.drops.single().currentMinutes)
             assertFalse(result.campaigns.first { it.id == "public" }.linkStatusKnown)
+            assertEquals(TvCampaignSource.AccountInventory, result.campaigns.first { it.id == "campaign" }.tvSource)
+            assertEquals(TvCampaignSource.PublicCatalog, result.campaigns.first { it.id == "public" }.tvSource)
+            assertEquals(setOf("public", "campaign"), result.campaigns.map { it.id }.toSet())
+            assertTrue(result.rewardCampaignsAvailable)
+            assertEquals(now, result.rewardCatalogUpdatedAt)
+            assertNull(result.rewardCampaigns.single().rewardGroups.single().timesEarned)
             assertEquals(1, twitch.requestCount)
             assertEquals("Inventory", Json.parseToJsonElement(twitch.takeRequest().body.readUtf8()).jsonObject["operationName"]!!.jsonPrimitive.content)
-            val request = catalog.takeRequest()
-            assertEquals("GET", request.method); assertEquals("/catalog", request.path); assertEquals(0, request.bodySize)
-            for (header in listOf("Authorization", "Cookie", "Client-Id", "X-Device-Id", "Client-Session-Id", "Origin", "Referer", "X-Private")) assertNull(request.getHeader(header))
-            assertFalse(request.headers.toString().contains("private"))
+            val requests = List(2) { catalog.takeRequest() }
+            assertEquals(setOf("/api/twitch/drops", "/api/twitch/rewards"), requests.map { it.path }.toSet())
+            for (request in requests) {
+                assertEquals("GET", request.method); assertEquals(0, request.bodySize)
+                for (header in listOf("Authorization", "Cookie", "Client-Id", "X-Device-Id", "Client-Session-Id", "Origin", "Referer", "X-Private")) assertNull(request.getHeader(header))
+                assertFalse(request.headers.toString().contains("private"))
+            }
         } }
     }
 
@@ -218,9 +276,11 @@ class PublicCatalogTest {
     }
 
     @Test fun `catalog timestamp schema partial duplicates and unsafe restrictions are rejected`() {
+        assertContains(parsePublicCatalog("""{"refreshedAt":null,"games":[]}""", now).problem!!, "first scan")
+        assertContains(parsePublicRewards("""{"refreshedAt":null,"campaigns":[]}""", now).problem!!, "first scan")
         assertNotNull(parsePublicCatalog(feed(record(), time = now.minusSeconds(1801)), now).problem)
         assertNotNull(parsePublicCatalog(feed(record(), time = now.plusSeconds(301)), now).problem)
-        for (bad in listOf("{}", "[]", "garbage", "{\"lastUpdatedAt\":\"$now\",\"data\":null}")) assertNotNull(parsePublicCatalog(bad, now).problem)
+        for (bad in listOf("{}", "[]", "garbage", "{\"refreshedAt\":\"$now\",\"games\":null}")) assertNotNull(parsePublicCatalog(bad, now).problem)
         val duplicate = parsePublicCatalog(feed(record(), record(), record()), now)
         assertTrue(duplicate.campaigns.isEmpty()); assertNotNull(duplicate.problem)
         val malformed = listOf(
@@ -237,12 +297,12 @@ class PublicCatalogTest {
     @Test fun `catalog failures retain metadata throttle requests and cannot invalidate OAuth`() = runBlocking {
         MockWebServer().use { server ->
             server.start(); var time = now
-            val client = PublicCatalogClient(server.url("/catalog").toString()) { time }
+            val client = PublicCatalogClient(server.url("/").toString()) { time }
             server.enqueue(response(feed(record())))
             assertNull(client.fetch().problem)
             (1..8).map { async { client.fetch() } }.awaitAll()
             assertEquals(1, server.requestCount)
-            time = time.plusSeconds(61)
+            time = time.plusSeconds(301)
             server.enqueue(response("private-response").setResponseCode(401))
             val failed = client.fetch()
             assertEquals(1, failed.campaigns.size); assertContains(failed.problem!!, "Public catalog")
@@ -255,9 +315,72 @@ class PublicCatalogTest {
         }
     }
 
+    @Test fun `public feed validators and anonymous cooldowns are independent per route`() = runBlocking {
+        MockWebServer().use { server ->
+            var time = now
+            val client = PublicCatalogClient(server.url("/").toString()) { time }
+            server.enqueue(response(feed(record())).setHeader("ETag", "\"timed\"").setHeader("RateLimit-Reset", "420"))
+            assertNull(client.fetch().problem)
+            assertNull(server.takeRequest().getHeader("If-None-Match"))
+            server.enqueue(response(promotions()).setHeader("ETag", "W/\"promos\""))
+            assertNull(client.fetchRewards().problem)
+            assertNull(server.takeRequest().getHeader("If-None-Match"))
+            time = now.plusSeconds(300)
+            server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After", "900").setBody("private"))
+            val throttled = client.fetchRewards()
+            assertContains(throttled.problem!!, "rate limit")
+            assertEquals("promo", throttled.campaigns.single().id)
+            assertEquals("W/\"promos\"", server.takeRequest().getHeader("If-None-Match"))
+            assertNull(client.fetch().problem)
+            assertEquals(3, server.requestCount)
+            time = now.plusSeconds(420)
+            server.enqueue(MockResponse().setResponseCode(304))
+            val same = client.fetch()
+            assertNull(same.problem)
+            assertEquals(now, same.updatedAt)
+            assertEquals("campaign", same.campaigns.single().id)
+            assertEquals("\"timed\"", server.takeRequest().getHeader("If-None-Match"))
+            time = now.plusSeconds(1199)
+            assertNotNull(client.fetchRewards().problem)
+            assertEquals(4, server.requestCount)
+            time = now.plusSeconds(1200)
+            server.enqueue(response("""{"campaigns":[],"refreshedAt":"$time"}"""))
+            assertTrue(client.fetchRewards().campaigns.isEmpty())
+            server.takeRequest()
+            time = now.plusSeconds(1801)
+            server.enqueue(response(feed(time = time)))
+            assertTrue(client.fetch().campaigns.isEmpty())
+            assertNull(server.takeRequest().getHeader("If-None-Match"))
+        }
+    }
+
+    @Test fun `rewards feed failure preserves timed inventory and partial timed feed still shows promotions`() = runBlocking {
+        for (badRewards in listOf(true, false)) MockWebServer().use { twitch -> MockWebServer().use { catalog ->
+            twitch.enqueue(response(inventory(record(minutes = 18)).toString()))
+            catalog.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val rewards = request.path == "/api/twitch/rewards"
+                    if (rewards == badRewards) return MockResponse().setResponseCode(503)
+                    return response(if (rewards) promotions() else feed(record()))
+                }
+            }
+            val loaded = api(twitch, catalog).fetchCampaignInventory(session)
+            assertEquals(18, loaded.campaigns.single().drops.single().currentMinutes)
+            assertEquals(!badRewards, loaded.isPartial)
+            assertEquals(!badRewards, loaded.rewardCampaignsAvailable)
+            assertEquals(if (badRewards) emptyList() else listOf("promo"), loaded.rewardCampaigns.map { it.id })
+        } }
+    }
+
     @Test fun `catalog rejects oversized bodies and never follows redirects`(): Unit = runBlocking {
         MockWebServer().use { server -> MockWebServer().use { other ->
             server.start(); other.start()
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
+            server.enqueue(response(feed()))
+            val unavailable = PublicCatalogClient(server.url("/").toString()) { now }.fetch()
+            assertContains(unavailable.problem!!, "HTTP 503")
+            assertEquals(1, server.requestCount)
+            assertNull(PublicCatalogClient(server.url("/").toString()) { now }.fetch().problem)
             server.enqueue(response("{}").setResponseCode(302).setHeader("Location", other.url("/leak")))
             assertNotNull(PublicCatalogClient(server.url("/").toString()) { now }.fetch().problem)
             assertEquals(0, other.requestCount)
@@ -277,7 +400,10 @@ class PublicCatalogTest {
         val partial = mergeTvSources(duplicate, parsePublicCatalog(feed(record()), now))
         assertTrue(partial.campaigns.isEmpty())
         val retained = retainTvInventory(listOf(known), partial, now).single()
+        assertEquals(TvCampaignSource.Retained, retained.tvSource)
         assertFalse(retained.accountStateUsable); assertFalse(retained.canEarnLocallyAt(now))
+        val stillMissing = mergeTvSources(parseTvAccountInventory(inventory()), PublicCatalogResult(problem = "Public catalog unavailable"))
+        assertFalse(retainTvInventory(listOf(retained), stillMissing, now).single().accountStateUsable)
         assertFalse(retained.drops.single().canClaim); assertNull(retained.drops.single().claimId)
         assertFalse(retained.drops.single().hasCompletedProgress)
         assertFailsWith<TwitchApiException> { parseTvAccountInventory(Json.parseToJsonElement("""{"data":{"currentUser":{"inventory":{}}}}""").jsonObject) }
@@ -298,6 +424,26 @@ class PublicCatalogTest {
         assertEquals(12, retained.drops.single().currentMinutes)
         assertFalse(retained.drops.single().progressKnown); assertFalse(retained.linkStatusKnown)
         assertFalse(retained.drops.single().canClaim)
+    }
+
+    @Test fun `public additions to an account campaign use only matching Twitch award history`() {
+        val record = record(minutes = 12)
+        val base = record.getValue("timeBasedDrops").jsonArray.single().jsonObject
+        val extra = JsonObject(base + ("id" to JsonPrimitive("extra")))
+        val metadata = JsonObject(record + ("timeBasedDrops" to JsonArray(listOf(base, extra))))
+        val catalog = parsePublicCatalog(feed(metadata), now)
+        val account = parseTvAccountInventory(inventory(record))
+        for ((award, expected) in listOf(now to true, now.minusSeconds(86400) to false)) {
+            val campaign = mergeTvSources(account.copy(awards = mapOf("benefit" to award)), catalog).campaigns.single()
+            assertEquals(TvCampaignSource.AccountInventory, campaign.tvSource)
+            assertFalse(campaign.drops.first { it.id == "drop" }.isClaimed)
+            val added = campaign.drops.first { it.id == "extra" }
+            assertEquals(expected, added.isClaimed)
+            assertEquals(expected, added.progressKnown)
+            assertEquals(if (expected) 1 else 0, campaign.claimedDrops)
+            assertFalse(added.canClaim)
+            assertNull(added.claimId)
+        }
     }
 
     @Test fun `restricted catalog channels reject manual outside channel before Twitch request`() = runBlocking {

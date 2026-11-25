@@ -54,7 +54,7 @@ bounded and coalesces queued idempotent lifecycle requests. User Start/Stop comm
 intent inside that serialized command flow before idempotency checks; session reset clears the intent,
 while preference reset preserves it. Intent persistence is best-effort: a storage failure emits a safe
 warning but never prevents the requested Start or Stop lifecycle transition. Device authorization parses
-`authorization_pending`, increases its polling cadence for `slow_down`, surfaces `access_denied` and
+`authorization_pending`, increases its polling interval for `slow_down`, surfaces `access_denied` and
 `expired_token` immediately without routing either terminal outcome through transient retry, and
 rejects malformed/unknown replies. It retries genuinely transient
 Twitch/network failures until the code expires, and a completed login immediately schedules inventory
@@ -480,7 +480,7 @@ only `method`, `discovery`, `openRewardCampaigns`, `currentSession`, `accountInv
 `automaticClaims`, and `renewal`; it is null during unauthenticated attempts. Support is independent
 of operation health. `rewardCampaignsStatus` is `not_checked`, `unsupported`, `available`, or
 `unavailable`; the older availability boolean remains compatible. TV supports current-session
-polling and automatic timed-drop claims, but never the display-only reward listing.
+polling, automatic timed-drop claims and a display-only public reward listing.
 
 TV Inventory alone uses persisted hash
 `d86775d0ef16a63a33ad52e80eaff963b2d5b72fada7c991504a57496e1d8e4b`, with
@@ -522,8 +522,14 @@ If Inventory lags a confirmed completion, TV retains that historical minute coun
 instead of repeatedly watching the completed drop. One immediate reconciliation is followed by
 the existing approximately minute-spaced inventory checks. No watch-event 204 or public metadata
 can create completion. Ambiguous drop IDs across account campaigns reject all affected records.
-TV login keeps its method through failure/expiry, clears the consumed activation code during issued
-token validation, and offers a fresh TV code or explicit browser fallback.
+TV login keeps its method through failure and expiry. Upon token issuance, account state becomes
+`verifying`, `actionRequired` becomes false, and the activation URL, code and code expiry clear.
+OAuth identity is checked once on successful admission. The same token can retry transient network,
+HTTP 408, 429 and 5xx verification failures within two minutes, bounded by its own expiry.
+An invalid identity or unusable account inventory ends that attempt. Cancellation and the
+authentication generation guard the encrypted save. Device polling uses a five-second default when
+the interval is omitted and increases the interval by five seconds on each OAuth slow-down response.
+A TV code request stops on a malformed response and makes at most four attempts on temporary failures.
 TV renewal retry/reconnect status also remains in the account's status text across progress refreshes,
 so a later successful progress check cannot hide a renewal action that is still required.
 
@@ -549,13 +555,20 @@ lists and malformed restrictions still reject the campaign. Public catalog recor
 stricter explicit status/restriction/type requirements; public account fields remain discarded.
 Diagnostics contain only fixed rejection categories and counts, never IDs or upstream values.
 
-TV discovery combines account Inventory with `https://twitch-drops-api.sunkwi.com/v2/drops`.
-`PublicCatalogClient` owns an independent anonymous HTTP client and a bounded in-memory metadata
-cache. One request per minute is coalesced across callers, with no automatic retries, a 30-second
-call deadline and an 8 MiB decoded-body cap. The feed must have an RFC3339 `lastUpdatedAt` within
-30 minutes past / five minutes future and a `data[]` collection of groups with `rewards[]` campaign
-records. Limits are 2,000 groups/campaigns, 256 drops/dependencies per campaign/drop, 64 benefits
-per drop and 100 allowed channels; the merged runtime retains at most 4,000 campaigns.
+After reading Twitch account Inventory, TV discovery reads two anonymous routes on `drops.sunkwi.com`
+concurrently. `/api/twitch/drops` supplies timed campaigns in `games[].rewards[]`.
+`/api/twitch/rewards` supplies up to 500 view-only promotions in `campaigns[]`. Each route has its
+own in-memory cache, mutex, five-minute request floor, 30-second deadline and 8 MiB decoded-body cap.
+The server honors longer delta-second `RateLimit-Reset` and `Retry-After` values up to seven days.
+A valid `refreshedAt` can be up to 30 minutes old or five minutes in the future. Conditional reads
+use a complete, fresh response's ETag. A 304 preserves its original scan time. Once stale, the next
+eligible request asks for a full body. A fresh empty listing clears its cache.
+
+Timed limits are 2,000 groups/campaigns, 256 drops/dependencies per campaign/drop, 64 benefits per
+drop and 2,000 allowed participants per campaign. Each channel search checks at most 100 participants.
+On larger lists, recent public `liveChannels` hints can put matching participants first. They expire
+after ten minutes and must match both ID and login against the campaign's participant list. Twitch
+still checks the channel. The merged runtime retains at most 4,000 campaigns.
 Required IDs, dates, types, benefits, prerequisites and enabled
 channel restrictions are validated; unsupported/ambiguous records make coverage incomplete.
 Public `self` fields are discarded. Subscription-only rewards are not watchable. No feed URL or
@@ -570,8 +583,8 @@ Reward filters, prerequisite claims, campaign/drop windows, ACL checks, channel 
 confirmed-progress supervision still apply. TV claims require Twitch inventory evidence and a
 Twitch-issued claim identifier; CurrentDrop completion without that evidence triggers an inventory
 refresh, with minute polling while claim evidence is pending. Pending claim history reconciles only
-from Twitch evidence. TV sessions do not query the display-only Open Reward Campaigns endpoint;
-that panel reports a method limitation for TV and links to Twitch without suggesting a futile retry.
+from Twitch evidence. The TV rewards panel reads only public listing metadata and links to Twitch.
+Promotion feed failures affect the panel's availability independently of timed campaign completeness.
 
 Catalog failure/partial results retain bounded, unexpired metadata and fresh account inventory.
 Missing account progress can retain the last confirmed number but is marked unknown, and stale
@@ -580,10 +593,12 @@ suspend that mining pass. The cache is not persisted; after restart discovery ou
 inventory requires a usable feed. Third-party coverage is not a guarantee of Twitch eligibility.
 
 The explicit state contract adds `inventorySource` (`twitch` or `twitch_public_catalog`),
-`inventoryComplete`, sanitized `inventoryStatus`, and `catalogUpdatedAt`. Completeness describes
+`inventoryComplete`, sanitized `inventoryStatus`, `catalogUpdatedAt` and `rewardCatalogUpdatedAt`. Completeness describes
 source parsing/freshness, not guaranteed worldwide catalog coverage. Campaigns add `publicCatalog`
-and `accountStateUsable`; `linkStatusKnown=false` denotes unknown linkage. Drops add `progressKnown`;
-false means the numeric progress is not a current account observation, never confirmed zero.
+and `accountStateUsable`. TV campaigns also carry `discoverySource`, one of `account_inventory`,
+`public_catalog` and `retained`. Other methods return null. `linkStatusKnown=false` denotes
+unknown linkage. Drops use `progressKnown` to distinguish a current account reading from an
+unknown or historical value.
 The dashboard labels these states and incomplete discovery separately from transient mining errors.
 
 TV access/refresh tokens, client identity, and optional expiry live inside the existing AES-GCM session
@@ -598,10 +613,13 @@ raw upstream errors remain private.
 Renewal starts five minutes before a finite expiry, validates the same account and usable Twitch
 inventory, and atomically saves both tokens through the serialized runtime. Generation checks reject
 late reset/replacement/shutdown results. Stop preserves authentication renewal but does not resume
-mining. HTTP 429 renewal retries are bounded (five attempts, 1–60 seconds); an ambiguous exchange is
-not replayed. After receiving a rotation, validation/storage retries retain that candidate in memory
-rather than spending the preceding refresh token again. A crash between Twitch rotation and local
-commit can require reconnecting; atomic local replacement is not a distributed transaction. An
+mining. Scheduled renewal and a validation 401 share one rotation per session generation. A 401 wakes
+that operation and pauses use of the expired access token, including manual refreshes. The dashboard
+shows `renewing` until verification and storage succeed or reconnection is needed. A session with
+no advertised expiry waits for that signal. HTTP 429 can delay up to five exchange attempts,
+honoring a numeric `Retry-After` up to seven days with a 15-second default. An ambiguous exchange
+requires reconnecting. After a successful exchange, validation and storage retries use the issued
+candidate. A crash between Twitch rotation and local commit can require reconnecting. An
 expired TV access token preserves its encrypted refresh credential for renewal.
 
 `ClaimHistoryStore` writes account-scoped `claims-<numeric-user-id>.json` files using owner-only atomic

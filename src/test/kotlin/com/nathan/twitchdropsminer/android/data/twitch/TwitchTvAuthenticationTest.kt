@@ -102,10 +102,21 @@ class TwitchTvAuthenticationTest {
             server.start()
             val api = TwitchApiClient(OkHttpClient(), oauthBaseUrl = server.url("/").toString())
             server.enqueue(response("private-refresh").setResponseCode(429).setHeader("Retry-After", "9999"))
-            assertEquals(60, assertFailsWith<TvRefreshThrottledException> { api.refreshTvSession(session) }.retryAfterSeconds)
+            assertEquals(9999, assertFailsWith<TvRefreshThrottledException> { api.refreshTvSession(session) }.retryAfterSeconds)
             server.enqueue(response("private-refresh").setResponseCode(500))
             val failure = assertFailsWith<IllegalStateException> { api.refreshTvSession(session) }
             assertFalse(failure.message!!.contains("private-refresh"))
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun `a 503 requesting an immediate retry cannot replay a one-time OAuth exchange`() = runBlocking {
+        MockWebServer().use { server ->
+            val client = TwitchApiClient(OkHttpClient(), oauthBaseUrl = server.url("/").toString(), deviceClientId = TwitchTvClientId)
+            repeat(3) { server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0")) }
+            assertFailsWith<TwitchApiException> { client.pollDeviceToken("device-code", "device") }
+            assertEquals(1, server.requestCount)
+            assertFailsWith<IllegalStateException> { client.refreshTvSession(session) }
             assertEquals(2, server.requestCount)
         }
     }

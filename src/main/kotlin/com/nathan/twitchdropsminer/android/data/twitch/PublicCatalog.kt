@@ -1,80 +1,33 @@
 package com.nathan.twitchdropsminer.android.data.twitch
 
 import com.nathan.twitchdropsminer.android.data.model.Campaign
+import com.nathan.twitchdropsminer.android.data.model.RewardCampaign
+import com.nathan.twitchdropsminer.android.data.model.TvCampaignSource
+import com.nathan.twitchdropsminer.android.data.model.TvParticipantHints
 import java.time.Instant
-import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.HttpUrl.Companion.toHttpUrl
 
-data class PublicCatalogResult(
-    val campaigns: List<Campaign> = emptyList(),
+internal data class PublicFeedResult<T>(
+    val campaigns: List<T> = emptyList(),
     val updatedAt: Instant? = null,
     val problem: String? = null,
 )
 
-/** No session argument and no shared Twitch client, interceptors, cookies, or authenticators. */
-class PublicCatalogClient(
-    endpoint: String = "https://twitch-drops-api.sunkwi.com/v2/drops",
-    private val now: () -> Instant = Instant::now,
-) {
-    private val url = endpoint.toHttpUrl().also {
-        require(it.toString() == "https://twitch-drops-api.sunkwi.com/v2/drops" ||
-            (it.scheme == "http" && it.host in setOf("localhost", "127.0.0.1", "::1")))
-        require(it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null)
-    }
-    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .retryOnConnectionFailure(false).connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()
-    private val mutex = Mutex()
-    private var cached = PublicCatalogResult(problem = "Public catalog has not been checked.")
-    private var nextAttempt = Instant.MIN
+internal typealias PublicCatalogResult = PublicFeedResult<Campaign>
 
-    suspend fun fetch(): PublicCatalogResult = mutex.withLock {
-        val time = now()
-        if (time < nextAttempt && cached.updatedAt?.let { fresh(it, time) } != false) return@withLock cached
-        // One attempt per minute, also on failure. No transport or application retry loop.
-        if (time < nextAttempt) return@withLock cached.copy(problem = "Public catalog is stale; retained metadata.")
-        nextAttempt = time.plusSeconds(60)
-        val received = withContext(Dispatchers.IO) {
-            try {
-                client.newCall(Request.Builder().url(url).header("Accept", "application/json").build()).execute().use { response ->
-                    if (!response.isSuccessful) return@use PublicCatalogResult(problem = "Public catalog unavailable (HTTP ${response.code}); retained metadata.")
-                    val body = response.body ?: error("missing body")
-                    require(body.contentLength() <= MaxCatalogBytes)
-                    val source = body.source()
-                    require(!source.request(MaxCatalogBytes + 1))
-                    parsePublicCatalog(source.readUtf8(), now())
-                }
-            } catch (_: Exception) {
-                PublicCatalogResult(problem = "Public catalog unavailable or malformed; retained metadata.")
-            }
-        }
-        val prior = cached.campaigns.filter { it.endsAt?.isAfter(time) == true }
-        cached = received.copy(
-            campaigns = if (received.problem == null) received.campaigns else
-                (received.campaigns + prior).distinctBy { it.id }.take(2000),
-            updatedAt = received.updatedAt ?: cached.updatedAt,
-        )
-        cached
-    }
-}
+private const val MaxCampaignParticipants = 2000
 
-private const val MaxCatalogBytes = 8L * 1024 * 1024
-private fun fresh(updated: Instant, now: Instant) = updated >= now.minusSeconds(1800) && updated <= now.plusSeconds(300)
+internal fun freshCatalogScan(updated: Instant?, now: Instant) =
+    updated != null && updated >= now.minusSeconds(1800) && updated <= now.plusSeconds(300)
 
 /** Independently validates the public wire schema; account fields are deliberately discarded. */
 internal fun parsePublicCatalog(body: String, now: Instant): PublicCatalogResult {
     try {
         val root = Json.parseToJsonElement(body).jsonObject
-        val updated = Instant.parse(root.getValue("lastUpdatedAt").jsonPrimitive.content)
-        if (!fresh(updated, now)) return PublicCatalogResult(problem = "Public catalog timestamp is stale or in the future; retained metadata.")
-        val groups = root.getValue("data").jsonArray
+        if (root["refreshedAt"] == JsonNull) return PublicCatalogResult(problem = "Waiting for the public catalog's first scan.")
+        val updated = Instant.parse(root.getValue("refreshedAt").jsonPrimitive.content)
+        if (!freshCatalogScan(updated, now)) return PublicCatalogResult(problem = "Public catalog scan is out of date.")
+        val groups = root.getValue("games").jsonArray
         require(groups.size <= 2000)
         var partial = false
         var count = 0
@@ -94,7 +47,8 @@ internal fun parsePublicCatalog(body: String, now: Instant): PublicCatalogResult
                     val mapped = TwitchCampaignMapper.mapCampaign(normalized, emptyMap())
                     require(mapped.diagnostics.isEmpty())
                     requireNotNull(mapped.campaign).copy(
-                        publicCatalog = true, linked = false, linkStatusKnown = false,
+                        publicCatalog = true, tvSource = TvCampaignSource.PublicCatalog, linked = false, linkStatusKnown = false,
+                        tvParticipantHints = participantHints(record.jsonObject, now),
                         gameBoxArtUrl = mapped.campaign.gameBoxArtUrl ?: group["gameBoxArtURL"]?.jsonPrimitive?.contentOrNull,
                         drops = mapped.campaign.drops.map { it.copy(progressKnown = false, claimEvidenceKnown = false) },
                     )
@@ -108,6 +62,34 @@ internal fun parsePublicCatalog(body: String, now: Instant): PublicCatalogResult
     } catch (_: Exception) {
         return PublicCatalogResult(problem = "Public catalog schema is malformed; retained metadata.")
     }
+}
+
+internal fun parsePublicRewards(body: String, now: Instant): PublicFeedResult<RewardCampaign> {
+    val root = Json.parseToJsonElement(body).jsonObject
+    if (root["refreshedAt"] == JsonNull) return PublicFeedResult(problem = "Waiting for the public rewards catalog's first scan.")
+    val updated = Instant.parse(root.getValue("refreshedAt").jsonPrimitive.content)
+    if (!freshCatalogScan(updated, now)) return PublicFeedResult(problem = "Public rewards scan is out of date.")
+    // Only the display fields from this mapper are used. Grant counts require a Twitch account reading.
+    val listing = mapRewardCampaigns(root.getValue("campaigns").jsonArray)
+    return PublicFeedResult(listing.campaigns.filter { it.endsAt > now }, updated,
+        if (listing.available) null else "Public rewards listing is incomplete.")
+}
+
+private fun participantHints(record: JsonObject, now: Instant): TvParticipantHints? {
+    val stamp = (record["liveChannelsReadAt"] as? JsonPrimitive)?.contentOrNull ?: return null
+    val readAt = runCatching { Instant.parse(stamp) }.getOrNull() ?: return null
+    val channels = record["liveChannels"] as? JsonArray ?: return null
+    if (channels.size !in 1..MaxCampaignParticipants) return null
+    val logins = buildMap {
+        for (element in channels) {
+            val channel = element as? JsonObject ?: continue
+            if (channel["dropsEnabled"] != JsonPrimitive(true)) continue
+            val id = (channel["id"] as? JsonPrimitive)?.longOrNull ?: continue
+            val login = (channel["login"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+            if (id > 0 && login.length in 1..100) put(id, login)
+        }
+    }
+    return TvParticipantHints(readAt, logins).takeIf { logins.isNotEmpty() && it.recent(now) }
 }
 
 internal fun validateCampaignMetadata(record: JsonObject): JsonObject {
@@ -125,7 +107,7 @@ internal fun validateCampaignMetadata(record: JsonObject): JsonObject {
     val restricted = requireNotNull(restriction.booleanOrNull)
     require(allow["channels"] == null || allow["channels"] == JsonNull || allow["channels"] is JsonArray)
     val channels = if (restricted) allow.getValue("channels").jsonArray else JsonArray(emptyList())
-    require(channels.size <= 100 && (!restricted || channels.isNotEmpty()))
+    require(channels.size <= MaxCampaignParticipants && (!restricted || channels.isNotEmpty()))
     val cleanChannels = channels.map {
         val channel = it.jsonObject
         require(channel.text("id").toLong() > 0)

@@ -29,6 +29,7 @@ data class RuntimeSnapshot(
     val inventoryComplete: Boolean = false,
     val inventoryStatus: String? = null,
     val catalogUpdatedAt: Instant? = null,
+    val rewardCatalogUpdatedAt: Instant? = null,
     val progressStatus: String = "not_checked",
     val progressStatusDetail: String? = null,
     val channels: List<Channel> = emptyList(),

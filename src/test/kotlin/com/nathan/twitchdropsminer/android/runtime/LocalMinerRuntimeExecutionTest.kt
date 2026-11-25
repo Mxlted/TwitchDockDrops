@@ -139,7 +139,7 @@ class LocalMinerRuntimeExecutionTest {
     }
 
     @Test fun `TV identity survives preparation expiry denial and issued token validation failure`() = runBlocking {
-        for (mode in listOf("prepare", "expired", "denied", "issued")) {
+        for (mode in listOf("prepare", "expired", "denied", "issued", "wrong client")) {
             val store = sessionStore().also { it.saveTwitchSession(storedSession()) }
             val polls = AtomicInteger()
             val api = object : TwitchApi by AuthenticationTwitchApi() {
@@ -153,8 +153,9 @@ class LocalMinerRuntimeExecutionTest {
                     if (mode == "denied") throw DeviceAuthorizationException("access_denied", "Authorization denied")
                     return DeviceTokenPollResult.Authorized(TokenResponse("issued-access", "issued-refresh"))
                 }
-                override suspend fun validateAccessToken(accessToken: String) = ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
-                override suspend fun validateDropsAccess(session: StoredTwitchSession) { error("Account inventory unavailable") }
+                override suspend fun validateAccessToken(accessToken: String) = ValidatedToken("12345",
+                    if (mode == "wrong client") "different-client" else com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
+                override suspend fun validateTvAccountInventory(session: StoredTwitchSession) { error("Account inventory unavailable") }
             }
             val runtime = runtime(store, api, tvAuthenticationApi = api)
             try {
@@ -163,6 +164,7 @@ class LocalMinerRuntimeExecutionTest {
                 assertEquals("android_tv", failed.account.method)
                 assertEquals(storedSession(), store.twitchSession())
                 if (mode == "issued") { delay(100); assertEquals(1, polls.get()); assertNull(failed.account.oauthCode) }
+                if (mode == "wrong client") assertTrue(failed.error!!.contains("different client"))
             } finally { runtime.stopMiningAndJoin(shutdown = true) }
         }
     }
@@ -379,7 +381,7 @@ class LocalMinerRuntimeExecutionTest {
             override suspend fun pollDeviceToken(deviceCode: String, deviceId: String) = DeviceTokenPollResult.Authorized(
                 TokenResponse("tv-access", "tv-refresh", Instant.now().plusSeconds(3600)))
             override suspend fun validateAccessToken(accessToken: String) = ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) { error("Twitch inventory unavailable") }
+            override suspend fun validateTvAccountInventory(session: StoredTwitchSession) { error("Twitch inventory unavailable") }
         }
         val runtime = runtime(store, api, tvAuthenticationApi = api)
         try {
@@ -388,6 +390,77 @@ class LocalMinerRuntimeExecutionTest {
             assertEquals(old, store.twitchSession())
             assertFalse(runtime.snapshot.value.account.isAuthenticated)
         } finally { runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
+    @Test fun `TV approval at code expiry retries inventory with one exchange and one identity check`() = runBlocking {
+        val original = storedSession()
+        val store = sessionStore().also { it.saveTwitchSession(original) }
+        val start = Instant.now()
+        val clock = AtomicReference(start)
+        val polls = AtomicInteger()
+        val identities = AtomicInteger()
+        val checks = AtomicInteger()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun requestDeviceCode(deviceId: String) =
+                DeviceAuthorization("private-device", "CODE", "https://www.twitch.tv/activate", start.plusSeconds(2), 1)
+            override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult {
+                polls.incrementAndGet()
+                clock.set(start.plusSeconds(3))
+                return DeviceTokenPollResult.Authorized(TokenResponse("issued", "rotating", start.plusSeconds(3600)))
+            }
+            override suspend fun validateAccessToken(accessToken: String): ValidatedToken {
+                identities.incrementAndGet()
+                return ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
+            }
+            override suspend fun validateTvAccountInventory(session: StoredTwitchSession) {
+                assertEquals("issued", session.accessToken)
+                if (checks.incrementAndGet() == 1) throw TwitchApiException(TwitchApiErrorType.Http, "Synthetic outage", httpStatus = 503)
+            }
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(emptyList())
+        }
+        val runtime = runtime(store, api, clock = clock::get, tvAuthenticationApi = api)
+        try {
+            runtime.startTvAuthentication()
+            val verifying = withTimeout(3500) { runtime.snapshot.first { it.account.statusText.contains("Retrying verification") } }.account
+            assertEquals(LoginState.Verifying, verifying.state)
+            assertFalse(verifying.isActionRequired)
+            assertNull(verifying.oauthCode)
+            assertNull(verifying.oauthUrl)
+            assertNull(verifying.deviceCode)
+            assertNull(verifying.expiresAt)
+            assertEquals(original, store.twitchSession())
+            withTimeout(20_000) { runtime.snapshot.first { it.account.isAuthenticated } }
+            assertEquals("issued", store.twitchSession()?.accessToken)
+            assertEquals(1, polls.get())
+            assertEquals(1, identities.get())
+            assertEquals(2, checks.get())
+        } finally { runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
+    @Test fun `reset during approved TV inventory verification discards the late result`() = runBlocking {
+        val store = sessionStore().also { it.saveTwitchSession(storedSession()) }
+        val checking = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun pollDeviceToken(deviceCode: String, deviceId: String) =
+                DeviceTokenPollResult.Authorized(TokenResponse("issued", "rotating"))
+            override suspend fun validateAccessToken(accessToken: String) =
+                ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
+            override suspend fun validateTvAccountInventory(session: StoredTwitchSession) {
+                checking.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+            }
+        }
+        val runtime = runtime(store, api, tvAuthenticationApi = api)
+        try {
+            runtime.startTvAuthentication()
+            withTimeout(3000) { checking.await() }
+            runtime.resetSessionAndJoin()
+            release.complete(Unit)
+            delay(100)
+            assertNull(store.twitchSession())
+            assertFalse(runtime.snapshot.value.account.isAuthenticated)
+        } finally { release.complete(Unit); runtime.stopMiningAndJoin(shutdown = true) }
     }
 
     @Test fun `TV rotation validates before atomic save and cannot revive reset`() = runBlocking {
@@ -416,6 +489,78 @@ class LocalMinerRuntimeExecutionTest {
             assertNull(store.twitchSession())
             assertFalse(runtime.snapshot.value.account.isAuthenticated)
         } finally { release.complete(Unit); runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
+    @Test fun `old access expiry during TV rotation preserves the issued candidate and spends the refresh token once`() = runBlocking {
+        val store = sessionStore()
+        val old = storedSession().copy(clientId = com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId,
+            refreshToken = "original-refresh", tokenExpiresAt = Instant.now().plusSeconds(30))
+        store.saveTwitchSession(old)
+        val validating = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val rotations = AtomicInteger()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession {
+                check(rotations.incrementAndGet() == 1) { "Refresh already spent" }
+                return old.copy(accessToken = "rotated", refreshToken = "next-refresh", tokenExpiresAt = null)
+            }
+            override suspend fun validateDropsAccess(session: StoredTwitchSession) {
+                validating.complete(Unit)
+                release.await()
+            }
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
+                if (session.accessToken == old.accessToken) {
+                    validating.await()
+                    throw TwitchApiException(TwitchApiErrorType.InvalidToken, "Old access expired")
+                }
+                return CampaignInventory(emptyList())
+            }
+        }
+        val runtime = runtime(store, api)
+        try {
+            runtime.bootstrap()
+            val paused = withTimeout(4000) { runtime.snapshot.first { it.currentTask == "Stored Twitch session needs renewal" } }
+            assertEquals(LoginState.Renewing, paused.account.state)
+            runtime.refreshInventory()
+            release.complete(Unit)
+            withTimeout(4000) { runtime.snapshot.first { it.account.isAuthenticated && store.twitchSession()?.refreshToken == "next-refresh" } }
+            assertEquals(1, rotations.get())
+        } finally { release.complete(Unit); runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
+    @Test fun `ambiguous TV exchange followed by old access expiry waits for reconnect without replay`() = runBlocking {
+        val store = sessionStore()
+        val old = storedSession().copy(clientId = com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId,
+            refreshToken = "original-refresh", tokenExpiresAt = Instant.now().plusSeconds(30))
+        store.saveTwitchSession(old)
+        val expire = CompletableDeferred<Unit>()
+        val rotations = AtomicInteger()
+        val inventories = AtomicInteger()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession {
+                rotations.incrementAndGet()
+                throw java.io.IOException("Connection closed after exchange")
+            }
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
+                inventories.incrementAndGet()
+                expire.await()
+                throw TwitchApiException(TwitchApiErrorType.InvalidToken, "Old access expired")
+            }
+        }
+        val runtime = runtime(store, api)
+        try {
+            runtime.bootstrap()
+            withTimeout(3000) { runtime.snapshot.first { it.account.statusText.contains("needs reconnection") } }
+            expire.complete(Unit)
+            withTimeout(3000) { runtime.snapshot.first { it.account.state == LoginState.Expired } }
+            runtime.refreshInventory()
+            runtime.startMining()
+            delay(1200)
+            assertEquals(old, store.twitchSession())
+            assertEquals(1, rotations.get())
+            assertEquals(1, inventories.get())
+            assertFalse(runtime.snapshot.value.miningActive)
+        } finally { expire.complete(Unit); runtime.stopMiningAndJoin(shutdown = true) }
     }
 
     @Test fun `TV rotation saves both tokens together after validation`() = runBlocking {

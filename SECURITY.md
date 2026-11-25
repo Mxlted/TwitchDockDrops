@@ -110,7 +110,12 @@ It never reuses tokens under another client. Refresh tokens are form fields to t
 OAuth token endpoint, never URLs, logs, or public state. Redirects and implicit transport retries
 are disabled; ambiguous token rotation requires reconnecting instead of blindly replaying it.
 TV acceptance/rotation requires OAuth identity and usable Twitch account inventory before atomic
-encrypted save. Catalog failure never invalidates Twitch credentials.
+encrypted save. A newly approved TV token stays in the current login operation's memory while the
+server retries temporary verification failures. Reset and replacement invalidate that operation.
+Catalog failure never invalidates Twitch credentials.
+An authoritative 401 for the old access token wakes the existing TV rotation. That operation owns
+the refresh grant until its replacement is verified or fresh sign-in is required. OAuth request
+bodies are single-use at the HTTP transport layer. A definite 429 can schedule a later attempt.
 Usable partial inventory can pass that check: malformed campaign records remain excluded and cannot
 acquire account state from the public feed. Invalid historical awards supply no claim evidence.
 A nonempty campaign list with no usable records still fails admission/rotation, preserving the saved
@@ -120,14 +125,18 @@ identity/Drops checks and authoritative-invalidity handling remain required. Mal
 device exchanges are terminal because the code may already be consumed. Public rejection messages
 use fixed wording and HTTP status only, never raw upstream details; credential redaction is unchanged.
 Browser login and its trust boundary remain available and unchanged. TV discovery uses the fixed
-HTTPS SunkwiBOT public catalog endpoint through a newly constructed, separate OkHttp client. It
-receives no session argument, shared interceptors/authenticators/cookie jar, Twitch headers, tokens,
+HTTPS routes `https://drops.sunkwi.com/api/twitch/drops` and `/api/twitch/rewards` through a
+separate OkHttp client. It receives no session argument, shared interceptors/authenticators/cookie jar, Twitch headers, tokens,
 account IDs or device IDs. Requests are anonymous GETs; redirects and implicit retries are disabled.
 Only constructor-only literal loopback URLs are injectable for tests. No public API configures the
 endpoint. Bodies, deadlines, concurrency, record counts and cache retention are bounded (see
 ARCHITECTURE.md). Public account-looking fields are ignored; catalog HTTP 401/403 is a discovery
 failure, never proof of invalid Twitch OAuth. Diagnostics expose fixed failure categories/status
-codes, never response bodies. Metadata remains untrusted text and uses the existing escaped UI.
+codes, never response bodies. Each route can receive only its own bounded HTTP entity tag on a
+conditional read. Public reward groups contribute display metadata. Grant counts still require
+Twitch account evidence. Public live-channel hints can reorder existing participants only when
+both ID and login match. The normal Twitch channel check follows. Metadata remains untrusted text
+and uses the existing escaped UI.
 
 The server also sends an access token in LISTEN messages only to
 `wss://pubsub-edge.twitch.tv/v1`. There is no user-configurable subscription URL or arbitrary topic

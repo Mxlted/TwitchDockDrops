@@ -58,13 +58,16 @@ class StateJsonTest {
             claimId = "private-claim")
         val encoded = StateJson().encode(RuntimeSnapshot(
             inventorySource = "twitch_public_catalog", inventoryComplete = false,
-            inventoryStatus = "Public catalog unavailable", catalogUpdatedAt = Instant.EPOCH,
+            inventoryStatus = "Public catalog unavailable", catalogUpdatedAt = Instant.EPOCH, rewardCatalogUpdatedAt = Instant.EPOCH.plusSeconds(60),
             campaigns = listOf(Campaign("campaign", "Campaign", "Game", publicCatalog = true,
+                tvSource = com.nathan.twitchdropsminer.android.data.model.TvCampaignSource.PublicCatalog,
                 linkStatusKnown = false, drops = listOf(drop)))), AppSettings(), emptyList())
         val snapshot = Json.parseToJsonElement(encoded).jsonObject.getValue("snapshot").jsonObject
         assertEquals("twitch_public_catalog", snapshot.getValue("inventorySource").jsonPrimitive.content)
         assertEquals("false", snapshot.getValue("inventoryComplete").toString())
         val campaign = snapshot.getValue("campaigns").jsonArray.single().jsonObject
+        assertEquals("public_catalog", campaign.getValue("discoverySource").jsonPrimitive.content)
+        assertEquals(Instant.EPOCH.plusSeconds(60).toString(), snapshot.getValue("rewardCatalogUpdatedAt").jsonPrimitive.content)
         assertEquals("false", campaign.getValue("linkStatusKnown").toString())
         assertEquals("false", campaign.getValue("drops").jsonArray.single().jsonObject.getValue("progressKnown").toString())
         assertFalse(encoded.contains("private-claim"))

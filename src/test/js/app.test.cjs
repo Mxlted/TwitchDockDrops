@@ -38,22 +38,59 @@ test('browser renewal guidance survives unrelated errors and an explicit Stop', 
   assert.match(c.renderSettings(data), /Reconnect Twitch in Settings &lt;saved&gt;/);
 });
 
-test('TV capabilities distinguish unsupported views and explain renewal and catalog coverage', () => {
+test('TV campaign filters distinguish account inventory and public listings, including a reward-only outage', () => {
   const c = client();
   const data = c.previewState();
-  data.snapshot.account.capabilities = {method:'android_tv',openRewardCampaigns:false,renewal:'refresh_token',discovery:'twitch_public_catalog'};
+  data.snapshot.account.capabilities = {method:'android_tv',openRewardCampaigns:true,renewal:'refresh_token',discovery:'twitch_public_catalog'};
   data.snapshot.account.method = 'android_tv';
   data.snapshot.rewardCampaignsAvailable = false;
   data.snapshot.catalogUpdatedAt = '2026-10-05T12:00:00Z';
-  data.snapshot.inventoryComplete = false;
-  const campaigns = c.renderCampaigns(data);
-  assert.match(campaigns, /does not fetch Open Reward Campaigns/);
-  assert.doesNotMatch(campaigns, /Refresh to retry/);
-  assert.match(campaigns, /Campaign catalog is incomplete/);
-  assert.match(campaigns, /Catalog updated/);
+  data.snapshot.inventoryComplete = true;
+  data.snapshot.rewardCampaignsStatus = 'unavailable';
+  for (const [i, campaign] of data.snapshot.campaigns.entries()) {
+    campaign.discoverySource = i === 0 ? 'account_inventory' : 'public_catalog';
+    campaign.name = i === 0 ? 'Owned campaign' : 'Catalog campaign';
+  }
+  c.ui.campaignFilter = 'account_inventory';
+  let campaigns = c.renderCampaigns(data);
+  assert.match(campaigns, /Owned campaign/);
+  assert.doesNotMatch(campaigns, />Catalog campaign</);
+  assert.match(campaigns, /public reward listing is incomplete/);
+  assert.match(campaigns, /Last public catalog scan/);
+  assert.doesNotMatch(campaigns, /Times earned/);
+  c.ui.campaignFilter = 'public_catalog';
+  campaigns = c.renderCampaigns(data);
+  assert.match(campaigns, />Catalog campaign</);
+  assert.doesNotMatch(campaigns, />Owned campaign</);
+  data.snapshot.rewardCampaignsAvailable = true;
+  data.snapshot.rewardCatalogUpdatedAt = data.snapshot.catalogUpdatedAt;
+  campaigns = c.renderCampaigns(data);
+  assert.match(campaigns, /class="reward-row"/);
+  assert.match(campaigns, /Public listings from SunkwiBOT/);
+  assert.doesNotMatch(campaigns, /Times earned|returned for your account/);
   assert.match(c.renderSettings(data), /needs no browser service/);
   data.snapshot.account.statusText = 'TV renewal needs reconnection';
   assert.match(c.renderOverview(data), /TV renewal needs reconnection/);
+  data.snapshot.account.capabilities.discovery = 'twitch';
+  assert.doesNotMatch(c.renderCampaigns(data), /data-filter="public_catalog"/);
+  assert.equal(c.ui.campaignFilter, 'all');
+});
+
+test('an approved TV code shows verification while a connected empty inventory has its own guidance', () => {
+  const c = client(), data = c.previewState();
+  data.snapshot.campaigns = [];
+  data.snapshot.inventoryComplete = true;
+  assert.match(c.renderCampaigns(data), /latest check returned no timed campaigns/);
+  data.snapshot.inventoryComplete = false;
+  assert.match(c.renderCampaigns(data), /coverage is still incomplete/);
+  data.snapshot.account = {state:'verifying', method:'android_tv', authenticated:false, statusText:'Checking your Twitch account'};
+  data.snapshot.phase = 'waitingfornetwork';
+  const view = c.renderOverview(data);
+  assert.match(view, /Twitch approved/);
+  assert.doesNotMatch(view, /Copy code|Request a new TV code|Open Twitch activation/);
+  data.snapshot.account.state = 'renewing';
+  data.snapshot.phase = 'stopped';
+  assert.match(c.renderOverview(data), /Renewing your <em>TV sign-in/);
 });
 
 test('TV expiry offers same method retry and browser fallback', async () => {

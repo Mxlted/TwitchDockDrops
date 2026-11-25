@@ -263,7 +263,7 @@ function renderOverview(data) {
   const authenticated = account.authenticated;
   const waitingForCode = account.actionRequired && account.oauthCode;
   const preparingLogin = !account.authenticated && account.state !== "expired" && !account.oauthCode &&
-    ["connecting", "authenticating"].includes(String(snapshot.phase || "").toLowerCase());
+    (["verifying", "renewing"].includes(account.state) || ["connecting", "authenticating"].includes(String(snapshot.phase || "").toLowerCase()));
   if (!snapshot.miningActive || !snapshot.activeCampaign || !snapshot.activeDrop) {
     ui.channelPickerOpen = false;
     ui.channelPickerLoading = false;
@@ -352,7 +352,7 @@ function renderWelcomeHero() {
       <div class="hero-copy">
         <p class="hero-kicker">Container ready</p>
         <h2>Connect Twitch to <em>start farming.</em></h2>
-        <p>Choose dashboard login or the desktop browser helper. Your verified Twitch session stays encrypted in this container.</p>
+        <p>Sign in through the dashboard, a desktop helper, or an experimental TV activation code. Your verified session stays encrypted on this server.</p>
         <div class="hero-actions">
           <button class="button button-primary" data-action="connect" type="button">${linkIcon()} Connect Twitch</button>
           <a class="button button-quiet" href="/?preview=active">Explore with preview data</a>
@@ -363,7 +363,7 @@ function renderWelcomeHero() {
         <ol class="step-list">
           ${renderStep(1, "Connect Twitch", "Choose a login method and sign in on Twitch.")}
           ${renderStep(2, "Choose priorities", "Pin the games you want first, or let Auto Mode find useful work.")}
-          ${renderStep(3, "Let it run", "The browser service or desktop helper renews your session. Mining runs on the server.")}
+          ${renderStep(3, "Let it run", "Mining runs on the server. Settings shows how your sign-in method renews.")}
         </ol>
       </aside>
     </section>`;
@@ -376,7 +376,8 @@ function renderLoginOptions() {
     <p>Sign in using the Docker browser. No desktop download or Node.js installation. Keep the browser service running for automatic renewal.</p>
     ${ui.dashboardLoginAvailable ? '<a class="button button-primary" href="/browser-login.html">Open dashboard login</a>' : '<p class="field-hint">Enable the optional browser service on the Docker host:</p><p><code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code></p>'}
     <h3>Experimental Android TV</h3>
-    <p>Optional device-code login with encrypted token renewal. Uses SunkwiBOT public campaign metadata with Twitch account inventory. Public coverage may lag or be incomplete. OAuth success alone does not verify earning, claims, or renewal. Browser login remains recommended.</p>
+    <p>Open twitch.tv/activate on your phone or computer and approve a one-time code. The server checks your Twitch account and inventory. TV sign-in needs no browser service or desktop helper.</p>
+    <p class="field-hint">Campaign discovery uses a public catalog. Earning and unattended renewal are experimental.</p>
     <button class="button button-quiet" data-action="connect-tv" type="button">Try experimental TV login</button>
     <h3>On your desktop</h3>
     <p>Use Chrome, Edge, or Chromium in a separate temporary profile. Requires Node.js 22.4 or newer and the helper running on your computer.</p>
@@ -447,6 +448,14 @@ function renderBrowserLoginHero(account) {
 }
 
 function renderLoginPreparingHero(account = {}) {
+  if (account.method === "android_tv" && account.state === "renewing") return `<section class="hero"><div class="hero-copy">
+    <p class="hero-kicker">Experimental Android TV</p><h2>Renewing your <em>TV sign-in.</em></h2>
+    <p role="status">${esc(account.statusText)}.</p><p>The server will reload your inventory once Twitch confirms the renewed session.</p>
+    <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></section>`;
+  if (account.method === "android_tv" && account.state === "verifying") return `<section class="hero"><div class="hero-copy">
+    <p class="hero-kicker">Experimental Android TV</p><h2>Twitch approved <em>your code.</em></h2>
+    <p role="status">${esc(account.statusText)}.</p><p>Your session will be saved once Twitch confirms your account and Drops inventory. You can close the activation tab.</p>
+    <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></section>`;
   if (account.method === "android_tv") return `<section class="hero" aria-busy="true"><div class="hero-copy">
     <p class="hero-kicker">Experimental Android TV</p><h2>Connecting <em>Twitch.</em></h2>
     <p>${esc(account.statusText || "Preparing a TV activation code")}. Account inventory must validate before this session is saved.</p>
@@ -645,7 +654,7 @@ function renderGamePriorities(data) {
         ${remote || query.length >= 2 ? `<div class="game-results" data-page-key="${attr(`${ui.gameScope}:${ui.gameResultQuery}:${ui.gamePage}`)}" aria-label="Matching categories" aria-busy="${remote && ui.gameSearchLoading}"><p class="field-hint ${ui.gameSearchError ? "search-error" : ""}" role="status">${esc(resultMessage)}</p>${matches.slice(0, resultLimit).map((name) => {
           const index = priorities.findIndex((game) => key(game) === key(name));
           const hasCampaign = campaigns.some((campaign) => key(campaign.gameName) === key(name));
-          return `<button class="game-result" type="button" data-action="add-priority" data-game="${attr(name)}" ${index >= 0 || full ? "disabled" : ""}><span>${esc(name)}${remote ? `<small>${hasCampaign ? "Campaign in your inventory" : "No campaign loaded"}</small>` : ""}</span><span>${index >= 0 ? `#${index + 1} saved` : full ? "List full" : "+ Add"}</span></button>`;
+          return `<button class="game-result" type="button" data-action="add-priority" data-game="${attr(name)}" ${index >= 0 || full ? "disabled" : ""}><span>${esc(name)}${remote ? `<small>${hasCampaign ? "Campaign loaded" : "No campaign loaded"}</small>` : ""}</span><span>${index >= 0 ? `#${index + 1} saved` : full ? "List full" : "+ Add"}</span></button>`;
         }).join("")}</div>` : ""}
         ${remote && query.length >= 4 && ui.gameResultQuery === query && (ui.gamePage > 0 || ui.gameNextCursor) ? `<nav class="pagination" aria-label="Category search pages"><button class="tiny-button" type="button" data-action="category-page" data-offset="-1" ${ui.gamePage === 0 || ui.gameSearchLoading ? "disabled" : ""}>Previous</button><span>Page ${ui.gamePage + 1}</span><button class="tiny-button" type="button" data-action="category-page" data-offset="1" ${!ui.gameNextCursor || ui.gameSearchLoading ? "disabled" : ""}>Next</button></nav>` : ""}
       </div>
@@ -668,6 +677,8 @@ function renderGamePriorities(data) {
 
 function renderCampaigns(data) {
   const campaigns = data.snapshot.campaigns;
+  const tv = data.snapshot.account.capabilities?.discovery === "twitch_public_catalog";
+  if (!tv && ["account_inventory", "public_catalog"].includes(ui.campaignFilter)) ui.campaignFilter = "all";
   const query = ui.campaignSearch.trim().toLowerCase();
   const filtered = campaigns.filter((campaign) => {
     const matchesQuery = !query || `${campaign.gameName} ${campaign.name}`.toLowerCase().includes(query);
@@ -676,6 +687,7 @@ function renderCampaigns(data) {
       || (ui.campaignFilter === "upcoming" && campaign.upcoming && !campaign.excluded)
       || (ui.campaignFilter === "linked" && campaign.linked)
       || (ui.campaignFilter === "unlinked" && campaign.linkStatusKnown && !campaign.linked)
+      || (tv && ["account_inventory", "public_catalog"].includes(ui.campaignFilter) && campaign.discoverySource === ui.campaignFilter)
       || (ui.campaignFilter === "priority" && campaign.priorityIndex >= 0)
       || (ui.campaignFilter === "excluded" && campaign.excluded);
     return matchesQuery && matchesFilter;
@@ -690,11 +702,13 @@ function renderCampaigns(data) {
   ui.campaignPage = Math.min(ui.campaignPage, pageCount - 1);
   const visible = filtered.slice(ui.campaignPage * 24, (ui.campaignPage + 1) * 24);
   const filters = [["all", "All"], ["active", "Active"], ["upcoming", "Upcoming"], ["linked", "Linked"], ["unlinked", "Unlinked"], ["priority", "Priority"], ["excluded", "Excluded"]];
+  if (tv) filters.splice(1, 0, ["account_inventory", "In my inventory"], ["public_catalog", "Catalog discoveries"]);
 
   return `
     <div class="page-stack">
       ${data.snapshot.error ? renderError(data.snapshot.error) : ""}
-      ${data.snapshot.account.capabilities?.discovery === "twitch_public_catalog" ? `<p class="field-hint">Discovery: Twitch account inventory + SunkwiBOT public catalog. Catalog updated ${esc(formatTime(data.snapshot.catalogUpdatedAt))}. ${data.snapshot.inventoryComplete ? "Public coverage does not prove account eligibility or earning." : "Campaign catalog is incomplete; account observations remain separate."}</p>` : ""}
+      ${tv ? `<p class="field-hint">Twitch supplies your inventory and progress. SunkwiBOT lists other campaigns to explore.
+        ${data.snapshot.catalogUpdatedAt ? `Last public catalog scan ${esc(formatDateTime(data.snapshot.catalogUpdatedAt))}.` : "Waiting for the first public catalog scan."}</p>` : ""}
       ${data.snapshot.inventoryStatus ? `<p class="field-hint" role="status">${esc(data.snapshot.inventoryStatus)}</p>` : ""}
       ${renderGamePriorities(data)}
       <section class="soft-card toolbar">
@@ -713,7 +727,7 @@ function renderCampaigns(data) {
           <div><h2>${filtered.length === campaigns.length ? `${campaigns.length} campaign${campaigns.length === 1 ? "" : "s"}` : `${filtered.length} of ${campaigns.length} campaigns`}</h2><p>Pinned games are mined first, in order. Excluded campaigns stay listed but are never mined.</p></div>
           <label class="sort-control">Sort <select id="campaignSort">${[["priority", "Game priority"], ["ending", "Ending soon"], ["name", "Game name"]].map(([value, label]) => `<option value="${value}" ${ui.campaignSort === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
         </div>
-        ${filtered.length ? `<div class="campaign-list">${visible.map(renderCampaignRow).join("")}</div>` : renderFilteredEmpty(campaigns.length)}
+        ${filtered.length ? `<div class="campaign-list">${visible.map(renderCampaignRow).join("")}</div>` : renderFilteredEmpty(campaigns.length, data.snapshot)}
         ${pageCount > 1 ? `<div class="pagination"><button class="tiny-button" data-action="campaign-page" data-offset="-1" ${ui.campaignPage === 0 ? "disabled" : ""}>Previous</button><span role="status">Page ${ui.campaignPage + 1} of ${pageCount}</span><button class="tiny-button" data-action="campaign-page" data-offset="1" ${ui.campaignPage === pageCount - 1 ? "disabled" : ""}>Next</button></div>` : ""}
       </section>
       ${renderRewardCampaigns(data.snapshot)}
@@ -732,31 +746,31 @@ function renderRewardCampaigns(snapshot) {
   const authenticated = snapshot.account.authenticated;
   const loading = snapshot.phase === "loadinginventory";
   const available = snapshot.rewardCampaignsAvailable;
-  const unsupported = snapshot.account.capabilities?.openRewardCampaigns === false;
+  const publicListing = snapshot.account.capabilities?.discovery === "twitch_public_catalog";
   const message = !authenticated ? "Connect Twitch to load available reward campaigns."
-    : unsupported ? "Android TV does not fetch Open Reward Campaigns. View these promotions on Twitch. Automatic timed-drop claiming remains supported."
     : loading ? "Refreshing reward campaigns…"
     : snapshot.rewardCampaignsStatus === "not_checked" ? "Reward campaigns have not been checked yet."
+    : publicListing && !available ? "The public reward listing is incomplete. Any saved listings are shown below."
     : !available ? "Reward campaigns are unavailable or incomplete. Refresh to retry; any previous details may be out of date."
-    : !campaigns.length ? "No open reward campaigns were returned for your account."
+    : !campaigns.length ? (publicListing ? "The public catalog lists no open reward campaigns." : "No open reward campaigns were returned for your account.")
     : "";
   return `<aside class="soft-card reward-panel" aria-labelledby="rewardCampaignHeading">
     <div class="reward-heading">
       <h2 id="rewardCampaignHeading">Open Reward Campaigns${authenticated && available ? ` <span class="reward-count">${campaigns.length}</span>` : ""}</h2>
       <button class="tiny-button" type="button" data-action="toggle-rewards" aria-label="${ui.rewardsExpanded ? "Hide" : "Show"} reward campaigns" aria-expanded="${ui.rewardsExpanded}" aria-controls="rewardCampaignList">${ui.rewardsExpanded ? "Hide" : "Show"}</button>
     </div>
-    <p class="reward-note">View-only. No automatic mining or claiming.</p>
+    <p class="reward-note">${publicListing ? `Public listings from SunkwiBOT. Check Twitch for your eligibility and grant counts.${snapshot.rewardCatalogUpdatedAt ? ` Last scan ${esc(formatDateTime(snapshot.rewardCatalogUpdatedAt))}.` : ""}` : "View-only. No automatic mining or claiming."}</p>
     <div id="rewardCampaignList" ${ui.rewardsExpanded ? "" : "hidden"}>
     ${ui.rewardsExpanded ? `
       ${message ? `<p class="drop-empty" role="status">${message}</p>` : ""}
-      ${authenticated && !unsupported && campaigns.length ? `<div class="reward-list">${campaigns.slice(ui.rewardPage * pageSize, (ui.rewardPage + 1) * pageSize).map(renderRewardRow).join("")}</div>` : ""}
+      ${authenticated && campaigns.length ? `<div class="reward-list">${campaigns.slice(ui.rewardPage * pageSize, (ui.rewardPage + 1) * pageSize).map(campaign => renderRewardRow(campaign, !publicListing)).join("")}</div>` : ""}
       ${authenticated && pages > 1 ? `<nav class="reward-pagination" aria-label="Reward campaign pages"><button class="tiny-button" type="button" data-action="reward-page" data-offset="-1" aria-label="Previous rewards" ${ui.rewardPage === 0 ? "disabled" : ""}>←</button><span role="status">${ui.rewardPage + 1} / ${pages}</span><button class="tiny-button" type="button" data-action="reward-page" data-offset="1" aria-label="Next rewards" ${ui.rewardPage === pages - 1 ? "disabled" : ""}>→</button></nav>` : ""}
       <a class="reward-twitch-link" href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener noreferrer">View on Twitch <span aria-hidden="true">↗</span><span class="sr-only"> (opens in a new tab)</span></a>
     ` : ""}</div>
   </aside>`;
 }
 
-function renderRewardRow(campaign) {
+function renderRewardRow(campaign, showGrantCounts) {
   const expanded = ui.expandedRewards.has(campaign.id);
   const detailsId = `reward-details-${cssId(campaign.id)}`;
   const names = campaign.rewardNames;
@@ -769,12 +783,12 @@ function renderRewardRow(campaign) {
     <h3>${esc(campaign.name)}</h3>
     <p class="reward-context">${esc([campaign.brand, campaign.gameName || "Across Twitch"].filter(Boolean).join(" · "))}</p>
     <p class="reward-preview">${names.length ? `${esc(names.slice(0, 2).join(", "))}${names.length > 2 ? ` · +${names.length - 2} more` : ""}` : "Reward details on Twitch"}</p>
-    ${groups.length <= 1 ? `<p class="reward-context">Times earned · ${earned(singleGroup)}${groupLabel ? ` · ${esc(groupLabel)}` : ""}</p>` : ""}
+    ${showGrantCounts && groups.length <= 1 ? `<p class="reward-context">Times earned · ${earned(singleGroup)}${groupLabel ? ` · ${esc(groupLabel)}` : ""}</p>` : ""}
     <div class="reward-row-footer"><span>Ends ${esc(formatRelative(campaign.endsAt))}</span><button class="text-button" type="button" data-action="toggle-reward-details" data-id="${attr(campaign.id)}" aria-label="${expanded ? "Hide" : "Show"} details for ${attr(campaign.name)}" aria-expanded="${expanded}" aria-controls="${detailsId}">${expanded ? "Less" : "Details"} <span aria-hidden="true">${expanded ? "▴" : "▾"}</span></button></div>
     <div class="reward-details" id="${detailsId}" ${expanded ? "" : "hidden"}>
       ${campaign.summary ? `<p>${esc(campaign.summary)}</p>` : ""}
       ${names.length ? `<p><strong>Rewards:</strong> ${esc(names.join(", "))}</p>` : ""}
-      ${groups.length > 1 ? `<strong>Times earned</strong><ul>${groups.map((group, index) =>
+      ${showGrantCounts && groups.length > 1 ? `<strong>Times earned</strong><ul>${groups.map((group, index) =>
         `<li>${esc(group.rewardNames.join(", ") || `Reward group ${index + 1}`)} · ${earned(group)}</li>`).join("")}</ul>` : ""}
       <p class="reward-context">Check Twitch for full requirements and eligibility.</p>
     </div>
@@ -797,6 +811,7 @@ function renderCampaignLink(campaign) {
 function renderCampaignRow(campaign) {
   const priority = campaign.priorityIndex;
   const linkLabel = campaign.linkStatusKnown ? (campaign.linked ? "Linked" : "Unlinked") : "Link unknown";
+  const source = {account_inventory: "In my inventory", public_catalog: "Public catalog", retained: "Previously seen"}[campaign.discoverySource];
   const progress = percent(campaign.progress);
   const expanded = ui.expandedCampaigns.has(campaign.id);
   const timing = campaign.active && campaign.endsAt
@@ -814,6 +829,7 @@ function renderCampaignRow(campaign) {
       <div class="campaign-copy">
         <div class="campaign-tags">
           ${renderCampaignStatusChip(campaign)}
+          ${source ? `<span class="soft-chip is-plain">${esc(source)}</span>` : ""}
           <span class="soft-chip">${linkLabel}</span>
           ${priority >= 0 ? `<span class="priority-chip">Priority ${priority + 1}</span>` : ""}
           ${timing ? `<span class="soft-chip is-plain">${esc(timing)}</span>` : ""}
@@ -1057,8 +1073,13 @@ function renderError(message) {
   return `<div class="error-banner" role="alert"><span class="activity-seed">!</span><div><strong>Something needs attention</strong>${esc(message)}</div></div>`;
 }
 
-function renderFilteredEmpty(hasCampaigns) {
-  return `<div class="empty-state"><div>${emptyIcon()}<h3>${hasCampaigns ? "No campaigns match" : "No campaigns loaded"}</h3><p>${hasCampaigns ? "Try a different search or filter." : "Connect Twitch and refresh the inventory to begin."}</p></div></div>`;
+function renderFilteredEmpty(hasCampaigns, snapshot) {
+  const detail = hasCampaigns ? "Try a different search or filter."
+    : !snapshot.account.authenticated ? "Connect Twitch and refresh the inventory to begin."
+    : snapshot.phase === "loadinginventory" ? "Checking for campaigns…"
+    : snapshot.inventoryComplete ? "The latest check returned no timed campaigns. Check again later."
+    : "Campaign coverage is still incomplete. Refresh inventory to check again.";
+  return `<div class="empty-state"><div>${emptyIcon()}<h3>${hasCampaigns ? "No campaigns match" : "No campaigns loaded"}</h3><p>${detail}</p></div></div>`;
 }
 
 function renderUnavailable(message) {

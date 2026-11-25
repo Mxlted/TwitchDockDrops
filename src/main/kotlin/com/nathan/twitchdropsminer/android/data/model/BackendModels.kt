@@ -8,6 +8,8 @@ enum class LoginState {
     Unknown,
     LoggedOut,
     LoginRequired,
+    Verifying,
+    Renewing,
     LoggedIn,
     Expired,
 }
@@ -31,6 +33,9 @@ data class LoginSession(
 
     val isActionRequired: Boolean
         get() = state == LoginState.LoginRequired || oauthCode != null
+
+    val tvAccessPaused: Boolean
+        get() = method == "android_tv" && (state == LoginState.Renewing || state == LoginState.Expired)
 }
 
 data class StoredTwitchSession(
@@ -100,6 +105,15 @@ data class CampaignDrop(
         get() = progressKnown && requiredMinutes > 0 && currentMinutes >= requiredMinutes
 }
 
+enum class TvCampaignSource(val wireName: String) {
+    AccountInventory("account_inventory"), PublicCatalog("public_catalog"), Retained("retained");
+}
+
+/** Public liveness hints can order existing participants. They never grant eligibility. */
+data class TvParticipantHints(val readAt: Instant, val loginsById: Map<Long, String>) {
+    fun recent(now: Instant) = readAt >= now.minusSeconds(600) && readAt <= now.plusSeconds(60)
+}
+
 data class Campaign(
     val id: String,
     val name: String,
@@ -123,6 +137,8 @@ data class Campaign(
     val publicCatalog: Boolean = false,
     val accountStateUsable: Boolean = true,
     val previouslyUnlinked: Boolean = false,
+    val tvSource: TvCampaignSource? = null,
+    val tvParticipantHints: TvParticipantHints? = null,
 ) {
     // Public discovery permits a supervised attempt, never an assertion of linkage.
     val canProbeAccount: Boolean

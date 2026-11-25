@@ -157,15 +157,17 @@ or open `/?preview=active` on your instance. Preview controls do not change the 
   sessions are preserved. The new durable renewal path still needs real-account endurance testing.
 - **Experimental Android TV login** is an optional choice with encrypted refresh-token renewal. It uses
   a different identity from the older Android mobile flow. Acceptance and renewal validate OAuth
-  identity and Twitch account inventory. TV discovery uses the anonymous [SunkwiBOT public catalog](https://twitch-drops-api.sunkwi.com/v2/drops);
-  linkage, progress and claims remain Twitch-authoritative. Unknown account state is labeled, and
-  incomplete catalog coverage preserves known metadata. Real-account discovery, earning, claims
-  and renewal still need verification. Browser login keeps its existing direct Twitch discovery.
+  identity and Twitch account inventory. After you approve a code, the dashboard shows verification
+  progress while the server retries temporary Twitch failures. In **Campaigns**, choose **In my
+  inventory** for campaigns returned by Twitch, or **Catalog discoveries** for other timed campaigns.
+  Twitch supplies linkage, progress and claim evidence. **Open Reward Campaigns** also lists public
+  promotions for TV users. Check your personal eligibility and grant counts on Twitch.
   TV does not require the browser service or desktop helper. **Request a new TV code** retries the
   same method; **Use browser login** opens the recommended fallback. **Waiting for Twitch to report
   a drop** preserves last confirmed progress without assuming earning. Completed drops can wait for
-  Twitch claim eligibility. The separate Open Reward Campaigns view is not fetched by TV; use its
-  Twitch link instead. Campaigns shows public catalog freshness and incomplete coverage.
+  Twitch claim eligibility. The timed and promotional listings show their own catalog scan times.
+  Real-account TV sign-in, earning, claims and automatic renewal still need verification.
+  [SunkwiBOT public catalog documentation](https://drops.sunkwi.com/docs)
 - Channels with a Twitch-confirmed permanent or temporary account ban are excluded from browser-session
   discovery, manual selection, and watching. Temporary restrictions end at a verified expiry or after
   Twitch confirms an unban. Experimental TV login cannot perform this browser-only check.

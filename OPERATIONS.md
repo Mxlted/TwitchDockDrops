@@ -484,7 +484,10 @@ reader flow, zoom, touch ergonomics, both themes, and real-account states.
 Browser login remains recommended. TV requires no browser companion or desktop helper for login or
 refresh-token renewal. After TV denial, expiry, or an inconclusive exchange, use **Request a new TV
 code** to stay with TV, or **Use browser login** for the browser choices. A code is no longer shown
-after Twitch issues its token; downstream validation does not poll that consumed code again.
+after Twitch issues its token. Once you see **Twitch approved your code**, you can close the
+activation tab. The server has up to two minutes to verify the account and inventory, subject to
+the token's own expiry. It retries temporary network and server failures with the same approval.
+If verification ends with an error, request a fresh code or choose browser login.
 
 **Waiting for Twitch to report a drop** is a successful observation of no current session, not zero
 minutes or proof of a stalled drop. Last confirmed progress stays intact. After at least three such
@@ -497,8 +500,12 @@ once. These errors do not by themselves log the account out.
 **Waiting for Twitch claim eligibility** means a confirmed completion lacks current claim evidence;
 the miner reconciles Inventory about once per minute without inventing or replaying claim IDs.
 Campaign discovery shows catalog source/time and incomplete coverage independently of the connection.
-The TV limitation in **Open Reward Campaigns** refers only to those view-only promotions; timed-drop
-polling and automatic claims remain implemented. Unknown campaign progress has no percentage/ETA.
+On Campaigns, **In my inventory** shows timed campaigns returned in the last Twitch account reading.
+**Catalog discoveries** shows additional timed campaigns listed by SunkwiBOT. **Previously seen**
+marks campaigns kept from an earlier load when current data is incomplete. Select **All** to see
+those rows. Unknown campaign progress has no percentage or ETA.
+The separate **Open Reward Campaigns** panel shows public promotions and its own last scan time.
+Use **View on Twitch** for personal eligibility, earning requirements and grant counts.
 
 Connect Twitch → **Try experimental TV login** requests a new code using the Android TV identity.
 It does not convert existing mobile/browser credentials. Existing encrypted credentials survive a
@@ -513,21 +520,25 @@ rejection categories/counts; a wholly unusable response still preserves the prev
 TV campaign discovery uses SunkwiBOT's public catalog; TV sessions never require the gated Twitch
 campaign list/detail operations. Browser sessions retain their direct discovery path. No new
 configuration, credentials, volume, ports or companion service is required. The JVM needs outbound
-HTTPS to `twitch-drops-api.sunkwi.com` in addition to its Twitch destinations.
+HTTPS to `drops.sunkwi.com` in addition to its Twitch destinations. Update an outbound firewall or
+DNS allowlist if it only permits the old catalog hostname.
 
 OAuth errors identify identity/session validation, Twitch inventory errors identify account access,
 and public catalog errors identify discovery coverage. Catalog outages, stale timestamps, malformed
 or partial responses preserve known metadata while reporting incomplete data on Campaigns. Refresh
-inventory retries discovery subject to the one-minute request floor. Catalog cache is memory-only;
-a restart during an outage can show only account-inventory campaigns. A link URL does not prove
-linkage, and unknown progress is not zero progress. Check/link the game account on Twitch.
+inventory checks Twitch again. Each public feed reuses its last result for at least five minutes
+and honors longer provider cooldowns. Refreshing repeatedly during that time reuses the cache.
+The cache is memory-only. A restart during an outage can show only account-inventory campaigns.
+Twitch supplies the account linkage and confirmed progress. Use Twitch to check or link a game account.
 Public metadata cannot make a reward claimable. Synthetic checks do not establish real-account
 login, natural renewal, discovery coverage, earning, failover or claims; verify these before relying
 on TV login as your only method.
 
-TV renewal saves access and refresh tokens together after same-account verification. Throttling
-retries are bounded; lost/ambiguous refresh replies require reconnecting, since a refresh token may
-have been consumed. Process death between remote rotation and local save can also require login.
+TV renewal saves access and refresh tokens together after same-account verification. If an old
+access token expires during renewal, the dashboard shows **Renewing your TV sign-in** and waits for
+the exchange already in progress. Your Start/Stop choice carries through renewal. If Twitch's reply
+to a refresh is lost, reconnect with a new code. A refresh token can be used once. Process death
+between remote rotation and local save can also require login.
 Browser sessions retain their existing renewal behavior.
 
 If an older build reported **Invalid TV token expiry** after authorization, rebuild the app with
