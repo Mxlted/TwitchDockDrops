@@ -28,7 +28,7 @@ LocalMinerRuntime (root-owned JVM source)
 The base Compose file runs this graph as one service. Splitting the static UI, API, and miner into separate
 containers would add synchronization and failure modes without improving isolation: they share one
 account session and one authoritative runtime state. `compose.browser.yaml` optionally adds an isolated
-Chromium/Xvfb/Node companion for dashboard authentication. It shares only the app's network namespace,
+Firefox/Chromium companion under Xvfb for dashboard authentication. It shares only the app's network namespace,
 has no data mounts, listens on loopback 8091, and is accessed through the existing same-origin JVM API.
 
 At process startup, `LocalMinerRuntime` restores any encrypted Twitch session and honors the persisted
@@ -122,7 +122,12 @@ GraphQL bodies are not read. Other command errors retain only the method and num
 `DashboardLogin` owns authentication transport only. Starting login requests a serialized runtime
 command that opens and claims an admission lease atomically; neither pairing code nor ticket enters
 the public state. A coroutine serializes companion startup, status/context transfers, and cleanup.
-The worker opens a headed Chromium browser under Xvfb. The UI relays JPEG frames and a bounded set of
+For TV device approval, the companion opens Twitch's fixed activation page in a temporary Firefox ESR
+profile. Puppeteer Core 25.19.0 controls the viewport. A local Firefox startup failure selects
+Chromium for that attempt. The runtime polls the existing device grant and verifies the account.
+Closing its viewer leaves a pending code available for approval on another device.
+
+For web login, the worker opens a headed Chromium browser under Xvfb. The UI relays JPEG frames and a bounded set of
 click, text, scroll, and key commands. Capture starts before the login page so proof issued during
 sign-in is retained. Finish sign-in collects successful Drops evidence in that same browser and reads
 only the secure, HttpOnly `KP_UIDz-ssn` cookie for exact host `k.twitchcdn.net`, path `/`. If present,
@@ -154,7 +159,7 @@ polls only its own attempt ID. Each attempt creates and removes a temporary prof
 uses ordinary Chromium on a separate authenticated Xvfb display: `xvfb-run -a`, a 1280x800 screen,
 a 1200x760 browser window, and Xauthority inside the owner-only profile. It never shares the interactive
 login display. The owned process group is terminated on completion, failure, timeout or cancellation.
-Interactive and renewal browsers disable GPU acceleration inside the container so overlapping
+Interactive and renewal Chromium processes disable GPU acceleration inside the container so overlapping
 headed Chromium instances fit the existing process/thread limit. Desktop helpers keep their default
 rendering configuration. Cleanup drains the owned POSIX process group even if its launcher exits first.
 Startup selects the single owned `about:blank` page through read-only target listing; readiness
@@ -202,7 +207,8 @@ token invalidity clears credentials. Reset,
 replacement login and shutdown cancel renewal and invalidate late results; Stop preserves renewal
 but prevents it from restarting mining, even if saving Stop fails. An in-memory intent remains authoritative
 for the current process. Renewal storage errors use fixed diagnostics and leave the previous encrypted
-session intact. Shutdown joins renewal cleanup and preserves Start/Stop intent.
+session intact. A validated browser result can be saved again while it is fresh if the first local
+write fails. Shutdown joins renewal cleanup and preserves Start/Stop intent.
 
 The runtime also tracks the same 15-second safety margin used by outgoing browser requests.
 If renewal has not completed by that deadline, the command loop cancels watch and inventory work,
@@ -212,7 +218,8 @@ A missing retained browser requires replacement sign-in. A connection failure to
 keeps retrying. Deadline and failure messages carry the session generation so late messages
 cannot pause a replacement login. The runtime records each change in Activity.
 
-Public browser endpoints explicitly serialize only a view ID, state/error, or JPEG image. The worker's
+Public browser endpoints explicitly serialize a view ID, state/error, or JPEG image. A device approval
+view also includes its mode and current public activation code. The worker's
 private status can include captured context but is never proxied wholesale. Worker routes reject
 Origin-bearing requests, require an internal header and the exact loopback Host, disable CORS, and
 bound bodies. The JVM only calls a fixed loopback address without redirects. It never exposes arbitrary
@@ -363,7 +370,9 @@ membership remains server-side for selection and is not included in campaign sta
 `snapshot.account.method` is `device`, `android_tv` (experimental), `browser`, or `dashboard` during integrated sign-in. An accepted
 integrated session uses `browser`, since its persisted credential type is the same as the helper's.
 `snapshot.account.browserRenewal` is normally null. During a renewal problem it contains a fixed
-`message` and a `proofExpired` boolean. A notice can arrive while the current proof is still usable.
+`message`, a `proofExpired` boolean, and a nullable `retryAt` timestamp.
+The account's `reconnectRequired` flag enables the appropriate browser or TV sign-in action.
+A notice can arrive while the current proof is still usable.
 At expiry, `miningActive` continues to reflect a pending Start so the Stop control stays available.
 The notice survives unrelated watch errors and Stop. A newly verified session clears it.
 `snapshot.account.username` is nullable public identity from the OAuth validation response's `login`
@@ -380,10 +389,21 @@ helper tickets never enter state/events/logs. The client renders helper instruct
 Twitch activation for this method. `dashboard` omits `oauthCode` and links to `/browser-login.html`.
 
 `GET /api/auth/options` advertises configured dashboard support. `GET /api/auth/dashboard/status`
-returns `{id,state,error}` (including an explicit unavailable state), and `GET /api/auth/dashboard/frame?id=...`
-returns `{image}` for the current interactive view. All responses bypass caches. The `start`, `finish`,
+returns `{id,state,error}` (including an explicit unavailable state). A device approval view also has
+`mode: "activation"` and shows the current public `userCode` during startup and interaction.
+`GET /api/auth/dashboard/frame?id=...` returns `{image}` for the current interactive view.
+All responses bypass caches. The `start`, `activate`, `finish`,
 `input`, and `cancel` routes under that prefix use POST, trusted Origin, strict JSON and the normal body
 limit. Start returns immediately after local lease setup and launches browser work asynchronously.
+Activate takes an empty object and attaches to the current TV authorization attempt. Cancel requires
+the matching view ID. Canceling or failing a pending managed web login and expiring an unaccepted
+pairing both restore the saved login and its mining intent. An older attempt cannot restore over a newer one.
+Helper status includes a per-ticket `revision` that advances after each verified save. A paired helper
+checks it after an interrupted submission. Temporary verification failure during helper renewal leaves
+the previous account active. An unchanged, still-current proof keeps its revision and skips the write.
+The dashboard bridge retries interrupted status reads and confirms a lost acknowledgment against the
+same browser and submission. Initial browser verification
+retries temporary read failures for up to two minutes within the proof's remaining usable lifetime.
 Input is at most 256 characters or a bounded coordinate/navigation event; credentials are relayed
 without trimming, logging, or persistence. Session material is never returned to the viewer.
 
@@ -616,8 +636,10 @@ late reset/replacement/shutdown results. Stop preserves authentication renewal b
 mining. Scheduled renewal and a validation 401 share one rotation per session generation. A 401 wakes
 that operation and pauses use of the expired access token, including manual refreshes. The dashboard
 shows `renewing` until verification and storage succeed or reconnection is needed. A session with
-no advertised expiry waits for that signal. HTTP 429 can delay up to five exchange attempts,
-honoring a numeric `Retry-After` up to seven days with a 15-second default. An ambiguous exchange
+no advertised expiry waits for that signal. A connection failure before writing the refresh grant
+or an explicit HTTP 429 schedules another attempt. Backoff starts at five seconds and doubles to
+five minutes. A longer numeric `Retry-After` is honored up to seven days, with a 15-second default
+for throttling. An ambiguous exchange
 requires reconnecting. After a successful exchange, validation and storage retries use the issued
 candidate. A crash between Twitch rotation and local commit can require reconnecting. An
 expired TV access token preserves its encrypted refresh credential for renewal.

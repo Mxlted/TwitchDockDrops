@@ -8,6 +8,7 @@ import com.nathan.twitchdropsminer.android.data.model.Channel
 import com.nathan.twitchdropsminer.android.data.model.DropReward
 import com.nathan.twitchdropsminer.android.data.model.LocalLogEntry
 import com.nathan.twitchdropsminer.android.data.model.LoginSession
+import com.nathan.twitchdropsminer.android.data.model.LoginState
 import com.nathan.twitchdropsminer.android.data.model.RuntimeActivity
 import com.nathan.twitchdropsminer.android.data.model.RuntimeSnapshot
 import com.nathan.twitchdropsminer.android.data.twitch.CategorySearchRequest
@@ -142,10 +143,12 @@ private fun LoginSession.toJson(): JsonObject = buildJsonObject {
     } } ?: JsonNull)
     put("method", method)
     put("state", state.name.lowercase())
+    put("reconnectRequired", reconnectRequired || browserRenewalNotice?.reconnect == true || state == LoginState.Expired)
     put("statusText", SafeText.diagnostic(statusText))
     put("browserRenewal", browserRenewalNotice?.let { notice -> buildJsonObject {
         put("message", notice.message)
         put("proofExpired", browserProofExpired)
+        putInstant("retryAt", browserRetryAt)
     } } ?: JsonNull)
     putNullable("userId", userId)
     putNullable("username", username.takeIf { isAuthenticated })

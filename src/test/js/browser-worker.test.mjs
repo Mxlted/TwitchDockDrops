@@ -4,6 +4,49 @@ import {once} from 'node:events';
 import {BrowserWorker, createWorkerServer, validateInput} from '../../../browser/worker.mjs';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {SeedFailure} from '../../../browser/renewal.mjs';
+import {openApprovalBrowser} from '../../../browser/activation.mjs';
+
+test('approval tries Firefox first and uses Chromium only on a launch failure', async () => {
+  for (const firefoxUnavailable of [false,true]) {
+    const engines = [], destinations = [];
+    const view = {page:{goto:async url => destinations.push(url)},close:async () => {}};
+    const result = await openApprovalBrowser({},new AbortController().signal,async engine => {
+      engines.push(engine);
+      if (engine === 'firefox' && firefoxUnavailable) throw Error('Missing executable');
+      return view;
+    });
+    assert.equal(result,view);
+    assert.deepEqual(engines,firefoxUnavailable ? ['firefox','chromium'] : ['firefox']);
+    assert.deepEqual(destinations,['https://www.twitch.tv/activate']);
+  }
+  let launches = 0, closed = 0;
+  await assert.rejects(openApprovalBrowser({},new AbortController().signal,async () => {
+    launches++;
+    return {page:{goto:async () => { throw Error('Navigation failed'); }},close:async () => { closed++; }};
+  }));
+  assert.equal(launches,1); assert.equal(closed,1);
+  const stop = new AbortController();
+  await assert.rejects(openApprovalBrowser({},stop.signal,async engine => {
+    assert.equal(engine,'firefox'); stop.abort(); throw Error();
+  }),{name:'AbortError'});
+});
+
+test('closing an approval window releases only its view and never exposes a web session', async () => {
+  let closed = 0;
+  const worker = new BrowserWorker({openApproval:async () => ({
+    page:{screenshot:async () => 'Zml4dHVyZQ=='},close:async () => { closed++; },
+  })});
+  const retained = {lease:'fixture-lease'};
+  worker.retained = retained;
+  await worker.activate('approval');
+  while (worker.status().state === 'starting') await sleep(1);
+  assert.equal((await worker.frame()).id,'approval');
+  assert.equal(worker.status().context,undefined);
+  await worker.cancel('old-view');
+  assert.equal(closed,0);
+  await worker.cancel('approval');
+  assert.equal(closed,1); assert.equal(worker.retained,retained);
+});
 
 test('input allows bounded typing and navigation, never arbitrary browser commands or shortcuts', () => {
   for (const value of [{kind:'text',text:' '},{kind:'text',text:'Twitch'},{kind:'key',key:'Tab',shift:true},{kind:'click',x:1099,y:759},{kind:'wheel',delta:-100}]) assert.equal(validateInput(value),value);

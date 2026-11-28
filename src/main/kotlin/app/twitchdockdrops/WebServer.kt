@@ -96,7 +96,7 @@ class WebServer(
                     streamEvents(exchange)
                 }
                 "/api/auth/options" -> exchange.requireGetAndRespond("{\"dashboard\":${dashboardLogin != null}}")
-                "/api/auth/dashboard/status", "/api/auth/dashboard/frame", "/api/auth/dashboard/start",
+                "/api/auth/dashboard/status", "/api/auth/dashboard/frame", "/api/auth/dashboard/start", "/api/auth/dashboard/activate",
                 "/api/auth/dashboard/finish", "/api/auth/dashboard/input", "/api/auth/dashboard/cancel" -> handleDashboardLogin(exchange)
                 "/api/auth/browser/claim", "/api/auth/browser/submit", "/api/auth/browser/status" ->
                     handleBrowserHelper(exchange)
@@ -130,8 +130,8 @@ class WebServer(
             exchange.respondJson(200, dashboardLogin?.view()?.toString() ?: "{\"id\":\"\",\"state\":\"unavailable\",\"error\":\"Enable the optional Docker browser service to use dashboard login.\"}")
             return
         }
-        if (action == "start" || action == "cancel") body!!.noFields()
-        if (action == "finish") { body!!.onlyFields("id"); body.requiredString("id", 36) }
+        if (action == "start" || action == "activate") body!!.noFields()
+        if (action == "finish" || action == "cancel") { body!!.onlyFields("id"); body.requiredString("id", 36) }
         if (action == "input") validateBrowserInput(body!!)
         val login = dashboardLogin ?: throw RequestException(503, "Dashboard login requires the optional Docker browser service.")
         try {
@@ -143,7 +143,10 @@ class WebServer(
                     return
                 }
                 "start" -> runBlocking { mutationMutex.withLock { login.start(runtime.startManagedBrowserAuthentication()) } }
-                "cancel" -> runBlocking { mutationMutex.withLock { login.cancel(); runtime.startBrowserAuthentication() } }
+                "activate" -> runBlocking { mutationMutex.withLock { login.startActivation() } }
+                "cancel" -> runBlocking { mutationMutex.withLock {
+                    login.cancelView(body!!.requiredString("id", 36))
+                } }
                 else -> login.command(action, body!!)
             }
             exchange.respondJson(202, "{\"ok\":true}")
@@ -225,7 +228,8 @@ class WebServer(
                         }
                         "/api/auth/browser/status" -> {
                             body.onlyFields("ticket")
-                            buildJsonObject { put("state", runtime.browserLoginStatus(body.requiredString("ticket", 64))) }
+                            val (state, revision) = runtime.helperLoginReceipt(body.requiredString("ticket", 64))
+                            buildJsonObject { put("state", state); put("revision", revision) }
                         }
                         else -> {
                             body.onlyFields("ticket", "context")
@@ -277,7 +281,7 @@ class WebServer(
             throw RequestException(405, "Method not allowed.")
         }
         return when (path) {
-            "/api/auth/tv/start" -> body.noFields().let { runtime.startTvAuthentication(); true }
+            "/api/auth/tv/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startTvAuthentication(); true }
             "/api/auth/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startAuthentication(); true }
             "/api/auth/browser/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startBrowserAuthentication(); true }
             "/api/auth/replace" -> body.noFields().let { dashboardLogin?.cancel(); runtime.replaceAuthentication(); true }

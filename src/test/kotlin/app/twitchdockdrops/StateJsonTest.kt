@@ -24,14 +24,16 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class StateJsonTest {
-    @Test fun `browser renewal exposes only the fixed notice and proof status`() {
+    @Test fun `browser renewal exposes only its notice recovery action and retry time`() {
         for (notice in BrowserRenewalNotice.entries) {
             val account = LoginSession(LoginState.LoggedIn, "Connected", method = "browser",
-                browserRenewalNotice = notice, browserProofExpired = true)
+                browserRenewalNotice = notice, browserProofExpired = true, browserRetryAt = Instant.EPOCH)
             val encoded = StateJson().encode(RuntimeSnapshot(account = account), AppSettings(), emptyList())
-            val renewal = Json.parseToJsonElement(encoded).jsonObject.getValue("snapshot").jsonObject
-                .getValue("account").jsonObject.getValue("browserRenewal").jsonObject
-            assertEquals(setOf("message", "proofExpired"), renewal.keys)
+            val publicAccount = Json.parseToJsonElement(encoded).jsonObject.getValue("snapshot").jsonObject.getValue("account").jsonObject
+            val renewal = publicAccount.getValue("browserRenewal").jsonObject
+            assertEquals(setOf("message", "proofExpired", "retryAt"), renewal.keys)
+            assertEquals(notice.reconnect.toString(), publicAccount.getValue("reconnectRequired").toString())
+            assertEquals(Instant.EPOCH.toString(), renewal.getValue("retryAt").jsonPrimitive.content)
             assertEquals(notice.message, renewal.getValue("message").jsonPrimitive.content)
             assertEquals("true", renewal.getValue("proofExpired").toString())
         }

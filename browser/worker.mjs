@@ -8,6 +8,7 @@ import {pathToFileURL} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Cdp, BrowserCapture, browserPort, startBrowser, stopBrowser, initialPageTarget} from '../src/main/resources/web/login-helper.mjs';
 import {issueSeed, readSdkCookie, validateSeed, SdkCookieUnavailable, seedFailureCode, RenewalOAuthInvalid} from './renewal.mjs';
+import {openApprovalBrowser, approvalInput} from './activation.mjs';
 
 const LEASE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function validateLeaseContext(context) {
@@ -41,6 +42,7 @@ export class BrowserWorker {
   constructor(options = {}) {
     this.session = null; this.executable = options.executable || executable; this.browserArgs = options.browserArgs || browserArgs;
     this.issue = options.issue || issueSeed;
+    this.openApproval = options.openApproval || openApprovalBrowser;
     this.retained = null;
   }
   status() {
@@ -91,6 +93,29 @@ export class BrowserWorker {
       if (this.retained !== s) await this.disposeBrowser(s);
       if (this.retained !== s) s.context = null;
     });
+  }
+  async activate(id) {
+    await this.release(this.session?.id);
+    const s = {id, approval:true, state:'starting', stop:new AbortController(), sequence:0};
+    this.session = s;
+    const signal = AbortSignal.any([s.stop.signal,AbortSignal.timeout(480000)]);
+    s.task = (async () => {
+      try {
+        s.view = await this.openApproval({chromium:this.executable,chromiumArgs:this.browserArgs},signal);
+        signal.throwIfAborted();
+        s.state = 'interactive';
+        await sleep(480000,undefined,{signal});
+      } catch {
+        if (!s.stop.signal.aborted) {
+          s.error = s.state === 'interactive' ? 'login_timeout' : 'browser_failed';
+          s.state = 'failed';
+        }
+      } finally {
+        try { await s.view?.close(); }
+        catch { s.state = 'failed'; s.error = 'browser_failed'; }
+        s.view = null;
+      }
+    })();
   }
   async run(s) {
     s.profile = await mkdtemp(join(tmpdir(),'dockdrops-browser-'));
@@ -181,6 +206,11 @@ export class BrowserWorker {
   async revoke(lease) {
     const retained = this.retained;
     if (!retained || retained.lease !== lease) return;
+    if (this.session?.approval) {
+      this.retained = null;
+      await this.disposeBrowser(retained);
+      return;
+    }
     await this.cancel();
   }
   async closeBrowser(s) {
@@ -194,6 +224,7 @@ export class BrowserWorker {
       s.stop.abort(); await s.task; s.context = null;
       if (this.session === s) this.session = null;
     }
+    if (id && s?.approval) return;
     const retained = this.retained; this.retained = null;
     if (retained) await this.disposeBrowser(retained);
   }
@@ -205,14 +236,16 @@ export class BrowserWorker {
   async frame() {
     const s = this.session;
     if (s?.state !== 'interactive') throw Error('Browser not ready');
-    const result = await s.cdp.command('Page.captureScreenshot',{format:'jpeg',quality:70,captureBeyondViewport:false});
-    if (typeof result.data !== 'string' || result.data.length > 2_000_000) throw Error('Frame too large');
-    return {id:s.id,image:result.data};
+    const image = s.approval ? await s.view.page.screenshot({type:'jpeg',quality:70,encoding:'base64'})
+      : (await s.cdp.command('Page.captureScreenshot',{format:'jpeg',quality:70,captureBeyondViewport:false})).data;
+    if (this.session !== s || s.state !== 'interactive' || typeof image !== 'string' || image.length > 2_000_000) throw Error('Frame unavailable');
+    return {id:s.id,image};
   }
   async input(body) {
     validateInput(body);
     const s = this.sessionFor(body.id);
     if (s.state !== 'interactive') throw Error('Browser not ready');
+    if (s.approval) return approvalInput(s.view.page, body);
     if (body.kind === 'click') {
       await s.cdp.command('Input.dispatchMouseEvent',{type:'mousePressed',x:body.x,y:body.y,button:'left',clickCount:1});
       await s.cdp.command('Input.dispatchMouseEvent',{type:'mouseReleased',x:body.x,y:body.y,button:'left',clickCount:1});
@@ -250,7 +283,7 @@ export function createWorkerServer(worker = new BrowserWorker(), port = 8091) {
     if (busy) { req.resume(); return send(429,{error:'Browser busy.'}); }
     busy = true;
     try {
-      if (req.method !== 'POST' || !['/start','/renew','/release','/revoke','/cancel','/finish','/input','/accepted'].includes(req.url)) return send(405,{error:'Method not allowed.'});
+      if (req.method !== 'POST' || !['/start','/activate','/renew','/release','/revoke','/cancel','/finish','/input','/accepted'].includes(req.url)) return send(405,{error:'Method not allowed.'});
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') return send(415,{error:'JSON required.'});
       let size = 0; const chunks = [];
       for await (const chunk of req) { size += chunk.length; if (size > (req.url === '/renew' ? 40*1024 : 4096)) throw Error('Too large'); chunks.push(chunk); }
@@ -258,11 +291,12 @@ export function createWorkerServer(worker = new BrowserWorker(), port = 8091) {
       if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/.test(body.id)) throw Error('Invalid id');
       if (req.url !== '/input' && Object.keys(body).some(k => !['id',...(req.url === '/accepted' ? ['sequence'] : []),...(req.url === '/renew' ? ['context','user_id'] : []),...(req.url === '/revoke' ? ['lease'] : [])].includes(k))) throw Error('Invalid fields');
       if (req.url === '/start') await worker.start(body.id);
+      if (req.url === '/activate') await worker.activate(body.id);
       if (req.url === '/renew') await worker.renew(body.id,body.context,body.user_id);
       if (req.url === '/cancel') await worker.cancel(body.id);
       if (req.url === '/release') await worker.release(body.id);
       if (req.url === '/revoke') { if (!LEASE.test(body.lease)) throw Error('Invalid lease'); await worker.revoke(body.lease); }
-      if (req.url === '/finish') { const s = worker.sessionFor(body.id); if (s.state !== 'interactive') throw Error('Not interactive'); s.finished = true; }
+      if (req.url === '/finish') { const s = worker.sessionFor(body.id); if (s.approval || s.state !== 'interactive') throw Error('Not interactive'); s.finished = true; }
       if (req.url === '/input') await worker.input(body);
       if (req.url === '/accepted') {
         const s = worker.sessionFor(body.id);

@@ -11,6 +11,7 @@ import com.nathan.twitchdropsminer.android.data.model.TwitchWebClientId
 import com.nathan.twitchdropsminer.android.data.model.capabilities
 import com.nathan.twitchdropsminer.android.data.model.inEarningOrder
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.time.Instant
 import java.time.format.DateTimeFormatterBuilder
 import java.util.Base64
@@ -98,7 +99,8 @@ class DeviceAuthorizationException(
     message: String,
 ) : IllegalStateException(message)
 
-class TvRefreshThrottledException(val retryAfterSeconds: Long) : IllegalStateException("TV renewal throttled.")
+open class TvRefreshDeferredException(val retryAfterSeconds: Long = 0) : IllegalStateException("TV renewal deferred.")
+class TvRefreshThrottledException(retryAfterSeconds: Long) : TvRefreshDeferredException(retryAfterSeconds)
 
 data class ValidatedToken(
     val userId: String,
@@ -503,16 +505,22 @@ class TwitchApiClient(
     override suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession = withContext(Dispatchers.IO) {
         require(sessionClientId(session) == TwitchTvClientId && session.browserContext == null)
         val refresh = requireNotNull(session.refreshToken)
+        val bodyStarted = AtomicBoolean()
         val request = Request.Builder().url(oauthUrl.newBuilder().addPathSegments("oauth2/token").build())
             .header("Origin", TwitchTvOrigin).header("User-Agent", TwitchTvAgent)
             .post(FormBody.Builder().add("client_id", TwitchTvClientId).add("grant_type", "refresh_token")
-                .add("refresh_token", refresh).build().forDeviceGrant()).build()
-        okHttpClient.newCall(request).readCancellable { response ->
-            if (response.code == 429) throw TvRefreshThrottledException(response.retryAfterSeconds()?.coerceAtLeast(1) ?: 15)
-            if (!response.isSuccessful) throw IllegalStateException("TV token renewal failed; saved credentials preserved. Reconnect if this persists.")
-            val token = response.body.readOAuthObject("TV renewal").tvTokenResponse()
-            session.copy(accessToken = token.accessToken, refreshToken = token.refreshToken,
-                savedAt = Instant.now(), tokenExpiresAt = token.expiresAt)
+                .add("refresh_token", refresh).build().forDeviceGrant { bodyStarted.set(true) }).build()
+        try {
+            okHttpClient.newCall(request).readCancellable { response ->
+                if (response.code == 429) throw TvRefreshThrottledException(response.retryAfterSeconds()?.coerceAtLeast(1) ?: 15)
+                if (!response.isSuccessful) throw IllegalStateException("TV token renewal failed; saved credentials preserved. Reconnect if this persists.")
+                val token = response.body.readOAuthObject("TV renewal").tvTokenResponse()
+                session.copy(accessToken = token.accessToken, refreshToken = token.refreshToken,
+                    savedAt = Instant.now(), tokenExpiresAt = token.expiresAt)
+            }
+        } catch (error: IOException) {
+            if (!bodyStarted.get()) throw TvRefreshDeferredException()
+            throw IllegalStateException("Twitch did not confirm the token exchange.")
         }
     }
 
@@ -1642,11 +1650,14 @@ private fun JsonElement?.asArray(): List<JsonElement> =
     (this as? JsonArray)?.toList() ?: emptyList()
 
 // OAuth grants can be consumed even if the reply is lost. Keep retries with the runtime.
-private fun FormBody.forDeviceGrant(): RequestBody = object : RequestBody() {
+private fun FormBody.forDeviceGrant(onWrite: () -> Unit = {}): RequestBody = object : RequestBody() {
     override fun isOneShot() = true
     override fun contentType() = this@forDeviceGrant.contentType()
     override fun contentLength() = this@forDeviceGrant.contentLength()
-    override fun writeTo(sink: BufferedSink) = this@forDeviceGrant.writeTo(sink)
+    override fun writeTo(sink: BufferedSink) {
+        onWrite()
+        this@forDeviceGrant.writeTo(sink)
+    }
 }
 
 private fun JsonObject.tvTokenResponse(): TokenResponse {

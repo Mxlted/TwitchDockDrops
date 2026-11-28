@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const path = require('node:path');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function viewer() {
+function viewer(search = '') {
   const elements = new Map();
   const calls = [];
   let status = {id:'',state:'idle'}, pendingStatus = null;
@@ -15,7 +15,7 @@ function viewer() {
     return elements.get(id);
   };
   const context = vm.createContext({
-    document:{getElementById:element,querySelectorAll:() => []}, window:{addEventListener() {}}, AbortSignal, setTimeout() {},
+    document:{getElementById:element,querySelectorAll:() => []}, window:{location:{search},addEventListener() {}}, AbortSignal, setTimeout() {},
     fetch:async (url,options) => {
       calls.push({url,body:options.body && JSON.parse(options.body)});
       const data = url.endsWith('/status') ? pendingStatus ? await pendingStatus : status
@@ -25,8 +25,20 @@ function viewer() {
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../../main/resources/web/browser-login.js'),'utf8') +
     '\nthis.driver = {poll,sendInput,start:()=>byId("start").handlers.click(),current:()=>({id:sessionId,state}),flush:()=>inputQueue};',context);
-  return {driver:context.driver,calls,status:value => { status = value; },pending:value => { pendingStatus = value; }};
+  return {driver:context.driver,calls,element,status:value => { status = value; },pending:value => { pendingStatus = value; }};
 }
+
+test('approval shows only the current user code and closes the specific viewer', async () => {
+  const c = viewer('?activation'); await tick();
+  await c.driver.start(); assert.ok(c.calls.some(call => call.url.endsWith('/activate')));
+  c.status({id:'view',state:'interactive',mode:'activation',userCode:'FIXTURE'});
+  await c.driver.poll();
+  assert.equal(c.element('userCode').textContent,'FIXTURE');
+  assert.equal(c.element('finish').hidden,true);
+  await c.element('cancel').handlers.click();
+  assert.equal(c.calls.at(-1).body.id,'view');
+  assert.equal(c.element('userCode').textContent,'');
+});
 
 test('an old viewer refuses replacement input even after an intervening idle status', async () => {
   const c = viewer(); await tick();

@@ -75,13 +75,14 @@ class BrowserSessionContext private constructor(
     }
 }
 
-enum class BrowserRenewalNotice(val message: String) {
+enum class BrowserRenewalNotice(val message: String, val reconnect: Boolean = false) {
     Waiting("Waiting for Docker to renew Twitch browser access."),
     Retrying("Automatic Twitch session renewal is temporarily unavailable. Docker will retry. Saved credentials were preserved."),
     ServiceUnreachable("The miner cannot reach the Docker browser service. Check that both services are running. Renewal will retry automatically."),
-    BrowserMissing("The Docker login browser is no longer available. Choose Reconnect Twitch in Settings to sign in again."),
-    ServiceDisabled("Docker browser renewal is disabled. Enable the browser service or reconnect Twitch in Settings."),
-    HelperRequired("Waiting for the desktop login helper. If the helper session has ended, reconnect Twitch in Settings."),
+    BrowserMissing("The saved login browser has closed. Reconnect Twitch to continue.", true),
+    ServiceDisabled("Enable the Docker browser service or reconnect Twitch to continue.", true),
+    HelperRequired("Waiting for the paired desktop helper to renew your login.", true),
+    HelperDisconnected("The desktop helper is no longer paired. Reconnect Twitch to continue.", true),
 }
 
 class BrowserLeaseUnavailableException : IllegalStateException(BrowserRenewalNotice.BrowserMissing.message)

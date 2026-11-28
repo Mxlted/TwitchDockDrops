@@ -1,0 +1,7 @@
+{
+  "name": "dockdrops-browser",
+  "private": true,
+  "dependencies": {
+    "puppeteer-core": "25.19.0"
+  }
+}

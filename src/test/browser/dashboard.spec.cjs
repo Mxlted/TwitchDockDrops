@@ -89,8 +89,8 @@ test('navigation, reward reasons, themes, layouts and automatic accessibility', 
 test('logged-out experimental login choice and keyboard dialog cancellation', async ({page}) => {
   await page.goto('/');
   await page.getByRole('button', {name:'Connect Twitch', exact:true}).click();
-  await expect(page.getByRole('button', {name:'Try experimental TV login'})).toBeVisible();
-  await expect(page.getByText(/Earning and unattended renewal are experimental/)).toBeVisible();
+  await expect(page.getByRole('button', {name:'Get a TV sign-in code'})).toBeVisible();
+  await expect(page.getByText(/experimental Android TV access/)).toBeVisible();
   // Never activate any login method.
   await navigate(page, 'settings');
   await page.getByRole('button', {name:'Reset settings', exact:true}).click();

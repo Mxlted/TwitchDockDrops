@@ -3,6 +3,36 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Login recovery and Firefox device approval - 2026-11-28
+
+- The account card shows when Docker will retry browser renewal or when Twitch needs another sign-in.
+  Reconnecting preserves priorities, exclusions, and the saved Start/Stop choice. Closing a pending
+  dashboard web login or letting an unused desktop pairing expire restores the last saved account.
+  A web session that depended on a retained browser still needs sign-in if that browser has closed.
+- Desktop-helper renewal keeps the account active during verification. After an interrupted upload,
+  the helper checks the accepted revision and retries temporary failures. Docker can retry a failed
+  local save of a verified renewal while the result is fresh. A lost browser acknowledgment is checked
+  against the same sign-in before the viewer closes.
+- **Get a TV sign-in code → Open approval browser** opens Twitch's activation page in Firefox ESR.
+  Chromium takes over if Firefox cannot start. The JVM handles TV approval polling and refresh-token
+  renewal. A rate limit or a connection failure before the token is sent schedules a retry. A lost
+  reply after it was sent offers a new TV code. The separate full web sign-in still uses Chromium.
+
+JDK 21 and Gradle 9.5.1 passed all **338 JVM tests** across 33 suites and built the distribution.
+The Node suite passed **72 tests**, with two POSIX-only cases skipped on Windows. All ten changed
+scripts passed syntax checks. All **28 Playwright checks** passed on desktop and mobile in dark and
+light themes, including keyboard focus and automated accessibility. The browser image launched
+Firefox ESR on a blank page under the configured container restrictions. Node fixtures exercised
+Chromium fallback and cancellation. All 106 upload files matched their sources by SHA-256. Base and
+browser-enabled Compose configurations validated from the bundle with defaults and `.env.example`.
+Both images built from that bundle. With disposable storage on an isolated network, the app passed
+its health check and the browser worker reported ready. Neither container restarted.
+
+Operator checks still outstanding are Twitch approval and account verification, a natural expiry
+with mining resuming, and renewal after a service restart. For a desktop-helper account, check a
+temporary disconnect with the updated helper running. Manual desktop and mobile checks include the
+approval viewer, keyboard focus, and the reconnect action in both themes.
+
 ## Experimental TV sign-in and campaign coverage - 2026-11-25
 
 The packaged JVM client read **96 timed campaigns across 77 games and two open reward promotions**

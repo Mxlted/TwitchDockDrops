@@ -31,6 +31,7 @@ const CLIENT = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
 const HEADER_NAMES = new Set(['authorization', 'client-id', 'client-integrity', 'client-version',
   'client-session-id', 'x-device-id', 'device-id', 'accept-language']);
 export class HelperError extends Error {}
+export class TemporaryDashboardError extends HelperError {}
 export class BrowserCommandError extends HelperError {
   constructor(method, code) {
     super(`Browser command ${method} failed (code ${Number.isInteger(code) ? code : 'unknown'}). Retry login or try another Chromium browser.`);
@@ -319,11 +320,67 @@ async function api(origin, path, body, signal) {
   try {
     response = await fetch(origin + '/api/auth/browser/' + path, {method:'POST', redirect:'error',
       headers:{'Content-Type':'application/json','Origin':origin},body:JSON.stringify(body),signal:AbortSignal.any([signal,AbortSignal.timeout(20000)])});
-  } catch { throw new HelperError('Cannot reach the dashboard. Check its address and network connection.'); }
+  } catch { signal.throwIfAborted(); throw new TemporaryDashboardError('Cannot reach the dashboard.'); }
+  if (response.status === 408 || response.status === 429 || response.status >= 500) {
+    throw new TemporaryDashboardError('The dashboard is temporarily unavailable.');
+  }
   if (!response.ok) throw new HelperError('Dashboard rejected the helper request. Request a new pairing code and run the helper again.');
-  const text = await response.text();
+  let text;
+  try { text = await response.text(); }
+  catch { signal.throwIfAborted(); throw new TemporaryDashboardError('The dashboard reply was interrupted.'); }
   if (text.length > 4096) throw new HelperError('Unexpected dashboard response.');
   return JSON.parse(text);
+}
+
+export async function maintainHelperSession({collect, request, signal, wait = ms => sleep(ms,undefined,{signal}), report = console.log}) {
+  let accepted = false, revision = 0, retry = 5000;
+  let pending = null;
+  while (!signal.aborted) {
+    try {
+      if (!pending) {
+        // Check the pairing before opening another browser after an outage or server restart.
+        if (accepted) await request('status');
+        let context;
+        try { context = await collect(); }
+        catch (error) {
+          signal.throwIfAborted();
+          if (!accepted) throw error;
+          throw new TemporaryDashboardError('The login browser is temporarily unavailable.');
+        }
+        pending = {expires:context.expires_at, acknowledged:false, polls:0};
+        await request('submit',context);
+        pending.acknowledged = true;
+      }
+      const receipt = await request('status');
+      if (receipt.state === 'failed') throw new HelperError('Twitch could not verify this sign-in. Reconnect Twitch from the dashboard.');
+      const unrecorded = !pending.acknowledged && receipt.revision === revision &&
+        (receipt.state === 'connected' || receipt.state === 'ready');
+      if (receipt.state === 'retry' || unrecorded) {
+        pending = null;
+        throw new TemporaryDashboardError('Session verification was interrupted.');
+      }
+      // A lost submit reply may follow an atomic save. A newer receipt confirms that exact
+      // single outstanding submission. Older servers need an acknowledged submit reply.
+      const confirmed = Number.isSafeInteger(receipt.revision) ? receipt.revision > revision : pending.acknowledged;
+      const stillCurrent = accepted && pending.acknowledged && receipt.revision === revision;
+      if (receipt.state === 'ready' && (confirmed || stillCurrent)) {
+        const expires = pending.expires;
+        revision = receipt.revision ?? revision;
+        if (!accepted || retry > 5000) report('Twitch session accepted. Leave this helper running for renewal.');
+        accepted = true; pending = null; retry = 5000;
+        await wait(Math.max(15, Math.min(1800, Math.floor((expires - Date.now()/1000)/2))) * 1000);
+      } else {
+        if (++pending.polls >= 180) throw new HelperError('The server could not confirm this submission. Check the dashboard before reconnecting.');
+        await wait(1000);
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof TemporaryDashboardError)) throw error;
+      if (retry === 5000) report('Renewal was interrupted. The helper will retry automatically.');
+      await wait(retry);
+      retry = Math.min(retry * 2, 300000);
+    }
+  }
 }
 
 export async function main(args = process.argv.slice(2)) {
@@ -355,21 +412,11 @@ export async function main(args = process.argv.slice(2)) {
     const closed = new Promise(resolve => interactive.once('exit',resolve));
     await Promise.race([closed, sleep(900000,undefined,{signal:stop.signal}).then(() => { throw new HelperError('Login timed out.'); })]);
     console.log('Verifying Drops access. Keep this helper open for automatic session renewal.');
-    while (!stop.signal.aborted) {
-      const context = await capture(executable,profile,stop.signal);
-      await api(origin,'submit',{ticket,context},stop.signal);
-      let ready = false;
-      for (let i = 0; i < 90; i++) {
-        const {state} = await api(origin,'status',{ticket},stop.signal);
-        if (state === 'ready') { ready = true; break; }
-        if (state === 'failed') throw new HelperError('Twitch rejected server-side verification. Check login and miner network routing, then reconnect.');
-        await sleep(1000,undefined,{signal:stop.signal});
-      }
-      if (!ready) throw new HelperError('Server verification timed out. Check the dashboard before retrying.');
-      console.log('Session accepted. Leave this helper running; Ctrl+C disconnects renewal.');
-      const seconds = Math.max(15,Math.min(1800,Math.floor((context.expires_at - Date.now()/1000) / 2)));
-      await sleep(seconds*1000,undefined,{signal:stop.signal});
-    }
+    await maintainHelperSession({
+      collect:() => capture(executable,profile,stop.signal),
+      request:(action,context) => api(origin,action,context ? {ticket,context} : {ticket},stop.signal),
+      signal:stop.signal,
+    });
   } finally {
     stop.abort(); input.close(); await stopBrowser(interactive);
     if (profile) {

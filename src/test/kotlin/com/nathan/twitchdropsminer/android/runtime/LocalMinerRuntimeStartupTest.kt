@@ -132,7 +132,7 @@ class LocalMinerRuntimeStartupTest {
         val resumed = withTimeout(2_000) {
             runtime.snapshot.first { snapshot -> snapshot.miningActive }
         }
-        assertTrue(resumed.activity.any { it.title == "Resuming mining after restart" })
+        assertTrue(resumed.activity.any { it.title == "Resuming mining with the saved Twitch login" })
         runtime.stopMiningAndJoin()
         assertTrue(settings.settings.value.miningRequested)
     }

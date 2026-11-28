@@ -14,6 +14,7 @@ class BrowserLoginAdmission(private val clock: () -> Instant = Instant::now) {
     private var attempts = 0
     private var state = "closed"
     private var account: String? = null
+    private var revision = 0L
     data class Lease(val generation: Long, val expectedAccount: String?)
     @Synchronized fun open(): Pair<String, Instant> {
         clear()
@@ -24,7 +25,7 @@ class BrowserLoginAdmission(private val clock: () -> Instant = Instant::now) {
     }
     @Synchronized fun clear() {
         generation++
-        code = null; ticket = null; attempts = 0; account = null; state = "closed"
+        code = null; ticket = null; attempts = 0; account = null; revision = 0; state = "closed"
     }
     @Synchronized fun claim(candidate: String): String {
         require(state == "waiting" && clock() < expiresAt && attempts < 5) { "Helper pairing is closed. Request a new code." }
@@ -43,11 +44,17 @@ class BrowserLoginAdmission(private val clock: () -> Instant = Instant::now) {
     }
     @Synchronized fun accepted(lease: Long, userId: String) {
         if (lease != generation) return
-        account = userId; state = "ready"; expiresAt = clock().plusSeconds(86400)
+        account = userId; state = "ready"; revision++; expiresAt = clock().plusSeconds(86400)
     }
     @Synchronized fun failed(lease: Long) { if (lease == generation) state = "failed" }
+    @Synchronized fun retry(lease: Long) { if (lease == generation) state = "retry" }
+    @Synchronized fun unchanged(lease: Long) { if (lease == generation && account != null) state = "ready" }
     @Synchronized fun status(candidate: String): String { authorize(candidate); return state }
-    @Synchronized fun pending(): Boolean = state in setOf("waiting", "connected", "verifying")
+    @Synchronized fun receipt(candidate: String): Pair<String, Long> = status(candidate) to revision
+    @Synchronized fun pending(): Boolean = account == null && clock() < expiresAt && state in setOf("waiting", "connected", "verifying")
+    @Synchronized fun pendingGeneration(): Long? = generation.takeIf { account == null && state != "closed" }
+    @Synchronized fun pendingGeneration(candidate: String): Long? = pendingGeneration().takeIf { equal(ticket, candidate) }
+    @Synchronized fun hasAcceptedHelper(): Boolean = account != null && clock() < expiresAt
     private fun authorize(candidate: String) {
         require(clock() < expiresAt && equal(ticket, candidate)) { "Helper connection expired or was revoked. Reconnect Twitch." }
     }

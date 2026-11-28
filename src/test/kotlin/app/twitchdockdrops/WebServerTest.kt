@@ -94,7 +94,7 @@ class WebServerTest {
             assertEquals(200, it.code); assertEquals("no-store", it.header("Cache-Control"))
             assertTrue(it.body!!.string().contains("unavailable"))
         }
-        for (action in listOf("start", "cancel", "finish", "input")) {
+        for (action in listOf("start", "activate", "cancel", "finish", "input")) {
             val path = "/api/auth/dashboard/$action"
             execute(path).use { assertError(it, 405) }
             execute(path, "POST", "{}", origin = "https://evil.example").use { assertError(it, 403) }

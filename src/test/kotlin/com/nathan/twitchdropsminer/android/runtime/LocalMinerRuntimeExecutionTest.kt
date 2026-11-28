@@ -714,7 +714,11 @@ class LocalMinerRuntimeExecutionTest {
         })
         try {
             runtime.bootstrap()
-            withTimeout(3000) { runtime.snapshot.first { it.error?.contains("Docker login browser") == true } }
+            val account = withTimeout(3000) { runtime.snapshot.first {
+                it.account.browserRenewalNotice == BrowserRenewalNotice.BrowserMissing
+            }.account }
+            assertTrue(account.browserRenewalNotice!!.reconnect)
+            assertNull(account.browserRetryAt)
             assertEquals("old-proof",store.twitchSession()?.browserContext?.headers?.get("client-integrity"))
             assertEquals(1,attempts.get())
         } finally { runtime.stopMiningAndJoin(shutdown=true) }
@@ -883,6 +887,85 @@ class LocalMinerRuntimeExecutionTest {
         } finally { releaseLookup.complete(Unit); runtime.stopMiningAndJoin() }
     }
 
+    @Test fun `a deferred TV exchange resumes without another code`() = runBlocking {
+        val store = sessionStore()
+        val old = storedSession().copy(clientId = com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId,
+            refreshToken = "fixture-refresh", tokenExpiresAt = Instant.now())
+        store.saveTwitchSession(old)
+        val calls = AtomicInteger()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession {
+                if (calls.incrementAndGet() == 1) throw com.nathan.twitchdropsminer.android.data.twitch.TvRefreshDeferredException()
+                return old.copy(accessToken = "renewed", refreshToken = "new-refresh", tokenExpiresAt = Instant.now().plusSeconds(3600))
+            }
+            override suspend fun validateDropsAccess(session: StoredTwitchSession) = Unit
+            override suspend fun fetchCampaigns(session: StoredTwitchSession) = emptyList<Campaign>()
+        }
+        val runtime = runtime(store, api)
+        try {
+            runtime.bootstrap()
+            withTimeout(3000) { runtime.snapshot.first { it.account.statusText.contains("will retry") } }
+            assertEquals(old, store.twitchSession())
+            withTimeout(8000) { while (store.twitchSession()?.accessToken != "renewed") delay(20) }
+            assertEquals(2, calls.get())
+        } finally { runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
+    @Test fun `approval view follows only the active device grant and cannot finish a login`() = runBlocking {
+        val store = sessionStore()
+        val approved = CompletableDeferred<Unit>()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult {
+                approved.await()
+                return DeviceTokenPollResult.Authorized(TokenResponse("fixture-access", "fixture-refresh", Instant.now().plusSeconds(3600)))
+            }
+            override suspend fun validateAccessToken(accessToken: String) =
+                ValidatedToken("42", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
+            override suspend fun validateTvAccountInventory(session: StoredTwitchSession) = Unit
+            override suspend fun fetchCampaigns(session: StoredTwitchSession) = emptyList<Campaign>()
+        }
+        val runtime = runtime(store, api, tvAuthenticationApi = api)
+        val worker = okhttp3.mockwebserver.MockWebServer()
+        var id = ""
+        worker.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val response = when (request.path) {
+                    "/activate" -> {
+                        val body = kotlinx.serialization.json.Json.parseToJsonElement(request.body.readUtf8()) as kotlinx.serialization.json.JsonObject
+                        assertEquals(setOf("id"), body.keys)
+                        id = body.getValue("id").toString().trim('"')
+                        "{}"
+                    }
+                    "/status" -> """{"id":"$id","state":"interactive","unexpected":"private-worker-field"}"""
+                    "/cancel" -> "{}"
+                    else -> error("Unexpected activation route")
+                }
+                return okhttp3.mockwebserver.MockResponse().setBody(response)
+            }
+        }
+        worker.start()
+        try {
+            app.twitchdockdrops.DashboardLogin(runtime, worker.port).use { bridge ->
+                kotlin.test.assertFailsWith<IllegalArgumentException> { bridge.startActivation() }
+                runtime.startTvAuthentication()
+                withTimeout(2000) { runtime.snapshot.first { it.account.oauthCode == "CODE-1" } }
+                bridge.startActivation()
+                withTimeout(3000) { while (bridge.view()["state"].toString() != "\"interactive\"") delay(10) }
+                val view = bridge.view()
+                assertEquals("\"CODE-1\"", view["userCode"].toString())
+                assertFalse(view.toString().contains("private-worker-field"))
+                assertFalse(view.toString().contains("device-code"))
+                kotlin.test.assertFailsWith<IllegalArgumentException> { bridge.cancelView("old-view") }
+                kotlin.test.assertFailsWith<IllegalArgumentException> { bridge.command("finish",
+                    kotlinx.serialization.json.JsonObject(mapOf("id" to kotlinx.serialization.json.JsonPrimitive(id)))) }
+                approved.complete(Unit)
+                withTimeout(5000) { while (bridge.view()["state"].toString() != "\"ready\"") delay(10) }
+                assertNull(bridge.view()["userCode"])
+                assertEquals("42", store.twitchSession()?.userId)
+            }
+        } finally { approved.complete(Unit); runtime.stopMiningAndJoin(shutdown = true); worker.close() }
+    }
+
     @Test fun `dashboard capture failure reports safe guidance and preserves saved credentials`(): Unit = runBlocking {
         val store = sessionStore()
         val saved = storedSession()
@@ -910,6 +993,7 @@ class LocalMinerRuntimeExecutionTest {
             assertTrue(view.contains("verified Drops access"))
             assertFalse(view.contains("secret-upstream-body"))
             assertEquals(saved.accessToken, store.twitchSession()?.accessToken)
+            withTimeout(2000) { runtime.snapshot.first { it.account.isAuthenticated && it.account.userId == saved.userId } }
         } finally { bridge.close(); server.close() }
     }
 
@@ -932,6 +1016,7 @@ class LocalMinerRuntimeExecutionTest {
             assertEquals(initial.browserLease,it); cancelled.set(true)
         })
         val phase = AtomicReference("capturing")
+        val firstStatus = AtomicBoolean(true)
         val sequence = AtomicInteger(1)
         val withContext = AtomicBoolean(true)
         var viewId = ""
@@ -939,10 +1024,14 @@ class LocalMinerRuntimeExecutionTest {
         server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
             override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
                 assertEquals("1", request.getHeader("X-DockDrops-Internal"))
+                if (request.path == "/status" && firstStatus.getAndSet(false)) return okhttp3.mockwebserver.MockResponse().setResponseCode(503)
                 val body = when (request.path) {
                     "/start" -> { viewId = (kotlinx.serialization.json.Json.parseToJsonElement(request.body.readUtf8()) as kotlinx.serialization.json.JsonObject)["id"].toString().trim('"'); "{}" }
                     "/status" -> """{"id":"$viewId","state":"${phase.get()}","sequence":${sequence.get()}${if (withContext.get()) ",\"context\":${initial.toJson()}" else ""}}"""
-                    "/accepted" -> { assertTrue(withContext.get()); phase.set("ready"); withContext.set(false); "{}" }
+                    "/accepted" -> {
+                        assertTrue(withContext.get()); phase.set("ready"); withContext.set(false)
+                        return okhttp3.mockwebserver.MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AFTER_REQUEST)
+                    }
                     "/cancel" -> { cancelled.set(true); "{}" }
                     "/release" -> { released.set(true); "{}" }
                     else -> "{}"
@@ -978,6 +1067,7 @@ class LocalMinerRuntimeExecutionTest {
         assertEquals("dashboard", runtime.snapshot.value.account.method)
         assertNull(runtime.snapshot.value.account.oauthCode)
         val second = runtime.startManagedBrowserAuthentication()
+        runtime.endManagedBrowserLogin(first)
         kotlin.test.assertFailsWith<IllegalArgumentException> { runtime.browserLoginStatus(first) }
         assertEquals("connected", runtime.browserLoginStatus(second))
         runtime.resetSessionAndJoin()
@@ -1005,10 +1095,18 @@ class LocalMinerRuntimeExecutionTest {
         val ticket = runtime.claimBrowserLogin(code)
         runtime.submitBrowserSession(ticket,browserContext())
         withTimeout(2000) { while (runtime.browserLoginStatus(ticket) != "ready") delay(10) }
+        assertEquals(1L, runtime.helperLoginReceipt(ticket).second)
         assertEquals("12345",store.twitchSession()?.userId)
+        val savedBytes = java.nio.file.Files.readAllBytes(directory.resolve("session.enc"))
+        runtime.submitBrowserSession(ticket,browserContext())
+        withTimeout(2000) { while (runtime.browserLoginStatus(ticket) != "ready") delay(10) }
+        assertEquals(1L, runtime.helperLoginReceipt(ticket).second)
+        kotlin.test.assertContentEquals(savedBytes, java.nio.file.Files.readAllBytes(directory.resolve("session.enc")))
         user = "67890"
         runtime.submitBrowserSession(ticket,browserContext())
         withTimeout(2000) { while (runtime.browserLoginStatus(ticket) != "failed") delay(10) }
+        assertEquals(1L, runtime.helperLoginReceipt(ticket).second)
+        assertTrue(runtime.snapshot.value.account.isAuthenticated)
         assertEquals("12345",store.twitchSession()?.userId)
         runtime.resetSessionAndJoin()
         assertNull(store.twitchSession())

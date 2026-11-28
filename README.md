@@ -69,7 +69,7 @@ docker compose -f compose.yaml -f compose.browser.yaml up --build -d
 On PowerShell, use `Copy-Item .env.example .env` instead of `cp`.
 
 Set `TZ` in `.env` to your local timezone (for example, `America/New_York`). The browser service has a
-1 GiB memory limit and adds Chromium to a separate image. For the lightweight desktop-helper setup,
+1 GiB memory limit and includes Firefox ESR and Chromium in a separate image. For the lightweight desktop-helper setup,
 omit `-f compose.yaml -f compose.browser.yaml`. That option needs Node.js 22.4+ and Chrome, Edge, or
 Chromium on a desktop that stays running. See [login options](./OPERATIONS.md#browser-login).
 
@@ -85,20 +85,24 @@ the [Operator Guide](./OPERATIONS.md#network-access) for loopback-only and rever
 ## Start farming in three steps
 
 1. Select **Connect Twitch** in the dashboard.
-2. Choose **Open dashboard login**, then **Start sign-in**. Sign in to Twitch in the displayed browser,
-   finish verification, and select **Finish sign-in**. **Use desktop helper** remains available as a fallback.
+2. For a session that renews with a refresh token, choose **Get a TV sign-in code**. Select **Open
+   approval browser** to approve in Firefox inside Docker, or enter the code on another device. This
+   uses experimental TV access. For web account features such as channel restriction checks, choose
+   **Open dashboard login → Start sign-in**, complete verification in Chromium, and select **Finish sign-in**.
 3. Choose game priorities or leave Auto Mode in charge, then start the miner.
 
 Twitch Dock Drops refreshes your campaigns, chooses an eligible live channel, reports watch progress,
 recovers from stalled channels, and claims completed Drops. Your saved session is restored after a
 container restart, and the miner resumes automatically if it was running before the restart. New dashboard
-logins renew entirely inside Docker. When SDK seed verification succeeds, renewal can resume after
+web logins renew entirely inside Docker. When SDK seed verification succeeds, renewal can resume after
 server/browser restarts. An expired SDK cookie can be replaced after Twitch confirms the saved account;
 new proof and campaign access must still pass verification. Otherwise the service retains its signed-in browser
 for renewal; your computer can be off, but reconnect after either Docker service restarts. Settings
-shows the active renewal mode. Reconnect once after upgrading to use this behavior.
-If browser access expires while watching, the account card shows whether Docker is retrying or needs
-another sign-in. Use **Settings → Reconnect Twitch** to keep your game priorities and exclusions.
+shows the active renewal mode. Existing sessions with a refresh token or a saved Docker renewal
+cookie resume renewal after an upgrade. Older browser sessions can switch modes by reconnecting.
+If browser access expires while watching, the account card shows the next retry time or offers
+**Reconnect Twitch**. Reconnecting keeps your game priorities, exclusions, and saved Start/Stop choice.
+Canceling an unfinished web sign-in restores the previously saved login, if available.
 See [browser login](./OPERATIONS.md#browser-login) for setup and troubleshooting.
 For Debian running inside Proxmox LXC, see the [LXC setup notes](./OPERATIONS.md#debian-docker-inside-proxmox-lxc).
 

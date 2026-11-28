@@ -110,6 +110,19 @@ class TwitchTvAuthenticationTest {
         }
     }
 
+    @Test fun `only a connection failure before sending the refresh credential can be retried`() = runBlocking {
+        val offline = OkHttpClient.Builder().addInterceptor { throw java.net.ConnectException("offline") }.build()
+        assertFailsWith<TvRefreshDeferredException> { TwitchApiClient(offline).refreshTvSession(session) }
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            val api = TwitchApiClient(OkHttpClient(), oauthBaseUrl = server.url("/").toString())
+            val error = assertFailsWith<IllegalStateException> { api.refreshTvSession(session) }
+            assertFalse(error is TvRefreshDeferredException)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
     @Test fun `a 503 requesting an immediate retry cannot replay a one-time OAuth exchange`() = runBlocking {
         MockWebServer().use { server ->
             val client = TwitchApiClient(OkHttpClient(), oauthBaseUrl = server.url("/").toString(), deviceClientId = TwitchTvClientId)

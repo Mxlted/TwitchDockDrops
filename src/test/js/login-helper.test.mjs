@@ -1,6 +1,70 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {CaptureObservation, BrowserCapture, dashboardUrl, BrowserCommandError, Cdp, initialPageTarget} from '../../main/resources/web/login-helper.mjs';
+import {CaptureObservation, BrowserCapture, dashboardUrl, BrowserCommandError, Cdp, initialPageTarget,
+  maintainHelperSession, TemporaryDashboardError} from '../../main/resources/web/login-helper.mjs';
+
+test('a lost receipt and a later browser outage recover without duplicating the pending upload', async () => {
+  const stop = new AbortController();
+  let collects = 0, submits = 0, polls = 0, accepted = 0;
+  const waits = [];
+  await maintainHelperSession({
+    signal:stop.signal, report() {},
+    collect:async () => {
+      if (++collects === 2) throw Error('Browser temporarily unavailable');
+      return {expires_at:Date.now()/1000+3600};
+    },
+    request:async action => {
+      if (action === 'submit') {
+        if (++submits === 1) throw new TemporaryDashboardError();
+        return {};
+      }
+      if (++polls === 1) throw new TemporaryDashboardError();
+      return {state:'ready',revision:submits};
+    },
+    wait:async ms => {
+      waits.push(ms);
+      if (ms > 300000 && ++accepted === 2) stop.abort();
+    },
+  });
+  assert.equal(submits,2); assert.equal(collects,3);
+  assert.deepEqual(waits.filter(ms => ms <= 300000),[5000,10000,5000]);
+});
+
+test('a lost submission with no saved revision is collected again after checking the pairing', async () => {
+  for (const idle of ['connected','ready','retry']) {
+    const stop = new AbortController();
+    const submitted = [];
+    let captures = 0;
+    await maintainHelperSession({
+      signal:stop.signal, report() {},
+      collect:async () => ({attempt:++captures, expires_at:Date.now()/1000+3600}),
+      request:async (action, context) => {
+        if (action === 'submit') {
+          submitted.push(context.attempt);
+          if (submitted.length === 1) throw new TemporaryDashboardError();
+          return {};
+        }
+        return submitted.length === 1 ? {state:idle,revision:0} : {state:'ready',revision:1};
+      },
+      wait:async ms => { if (ms > 300000) stop.abort(); },
+    });
+    assert.deepEqual(submitted,[1,2]);
+  }
+});
+
+test('a revoked helper ticket stops before another browser is opened', async () => {
+  let collects = 0, polls = 0;
+  await assert.rejects(maintainHelperSession({
+    signal:new AbortController().signal, report() {}, wait:async () => {},
+    collect:async () => { collects++; return {expires_at:Date.now()/1000+600}; },
+    request:async action => {
+      if (action === 'submit') return {};
+      if (++polls > 1) throw Error('Pairing closed');
+      return {state:'ready',revision:1};
+    },
+  }),/Pairing closed/);
+  assert.equal(collects,1);
+});
 
 test('startup selects only the one owned blank page without creating additional targets', () => {
   const target = {type:'page',url:'about:blank',webSocketDebuggerUrl:'ws://127.0.0.1:1/devtools/page/fixture'};

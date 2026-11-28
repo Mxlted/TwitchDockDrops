@@ -34,13 +34,18 @@ without `.env`; the supplied example changes host publication to `0.0.0.0` for e
   helper, passwords are entered directly on Twitch and never pass through the JVM. With dashboard
   login, input and browser screenshots pass through the same-origin JVM relay to the Docker browser;
   they are not logged or persisted. Existing device-authorized sessions remain supported. The optional
-  experimental Android TV flow sends users to Twitch activation without collecting their password.
+  experimental Android TV flow accepts approval directly on another device or through the dashboard
+  viewer. In the latter case the same input and screenshot relay applies. The approval browser opens
+  only the fixed Twitch activation URL. Its profile is temporary. OAuth tokens come directly from
+  Twitch to the JVM. The companion receives neither the private device code nor the issued tokens.
+  Viewer input, cancellation, and frames are scoped to the current attempt.
 - API responses never include OAuth access/refresh tokens or encryption keys.
 - Session data is encrypted with AES-256-GCM before it is written to `/data/session.enc`.
 - Replacement login keeps the old encrypted credential until the new session is validated and
   atomically saved. Mining and refresh cannot use it while authorization is active; explicit reset
-  still removes it. An interrupted or failed replacement can therefore restore the previous session
-  after restart.
+  still removes it. Closing a pending dashboard web login or expiring a pairing restores the previous
+  saved session. Restoration checks the attempt's generation. An interrupted TV token exchange in
+  the same process requires a fresh code before another rotation.
 - When Twitch rejects a stored token as invalid, the runtime cancels session work and deletes the
   encrypted credential before exposing the expired state, except an experimental TV session retains
   its encrypted refresh credential for same-account renewal. Explicit reset still deletes it.
@@ -115,7 +120,10 @@ server retries temporary verification failures. Reset and replacement invalidate
 Catalog failure never invalidates Twitch credentials.
 An authoritative 401 for the old access token wakes the existing TV rotation. That operation owns
 the refresh grant until its replacement is verified or fresh sign-in is required. OAuth request
-bodies are single-use at the HTTP transport layer. A definite 429 can schedule a later attempt.
+bodies are single-use at the HTTP transport layer. A definite 429 or a connection failure before
+the body starts writing can schedule a later attempt. A lost response after writing the grant
+requires reconnection. An interrupted helper upload is reconciled with the accepted revision on
+its existing pairing ticket.
 Usable partial inventory can pass that check: malformed campaign records remain excluded and cannot
 acquire account state from the public feed. Invalid historical awards supply no claim evidence.
 A nonempty campaign list with no usable records still fails admission/rotation, preserving the saved
@@ -232,7 +240,7 @@ does not fit the deployment. Do not grant privileged mode or mount the miner vol
 The temporary profile is on a 512 MiB tmpfs and is removed on normal cancellation/exit; container removal
 also discards it. Memory, shared memory, and process counts are bounded. Downloads are denied, arbitrary
 CDP/navigation commands are not relayed, and credentials are not included in browser process arguments.
-Container browsers disable GPU acceleration to avoid exhausting the 256-process/thread limit when
+Container Chromium processes disable GPU acceleration to avoid exhausting the 256-process/thread limit when
 login and private-display renewal overlap. This keeps ordinary headed Chromium, X authentication,
 and all container limits and permissions intact. POSIX cleanup also terminates owned descendants
 when their launcher has already exited.

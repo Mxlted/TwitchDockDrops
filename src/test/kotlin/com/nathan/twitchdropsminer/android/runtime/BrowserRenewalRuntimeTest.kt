@@ -416,6 +416,33 @@ class BrowserRenewalRuntimeTest {
         assertEquals("expired-cookie", store.twitchSession()?.browserContext?.sdkCookie?.value)
     }
 
+    @Test fun `a recovered disk saves the verified renewal without issuing a second one`() = runBlocking {
+        val store = store().also { it.saveTwitchSession(session()) }
+        val target = directory.resolve("session.enc")
+        val backup = directory.resolve("original.enc")
+        val issuances = AtomicInteger()
+        val api = object : TwitchApi by RenewalFixtureApi() {
+            override suspend fun validateBrowserContext(context: BrowserSessionContext): StoredTwitchSession {
+                Files.move(target, backup)
+                Files.createDirectory(target)
+                return session(context)
+            }
+        }
+        val runtime = runtime(store, api) { _, _ -> issuances.incrementAndGet(); context(true) }
+        try {
+            runtime.bootstrap()
+            awaitFailure(runtime)
+            assertNotNull(runtime.snapshot.value.account.browserRetryAt)
+            Files.delete(target)
+            Files.move(backup, target)
+            withTimeout(20000) {
+                runtime.snapshot.first { it.account.isAuthenticated && it.account.browserRenewalNotice == null }
+            }
+            assertEquals("fresh-proof", store.twitchSession()?.browserContext?.headers?.get("client-integrity"))
+            assertEquals(1, issuances.get())
+        } finally { runtime.stopMiningAndJoin(shutdown = true) }
+    }
+
     @Test fun `cancelled identity or catalog validation cannot install after reset replacement or shutdown`() = runBlocking {
         for (stage in listOf("identity", "catalog")) for (action in listOf("reset", "replace", "shutdown")) {
             val store = store().also { it.saveTwitchSession(session()) }

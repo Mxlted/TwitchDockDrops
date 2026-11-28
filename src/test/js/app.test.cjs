@@ -38,6 +38,19 @@ test('browser renewal guidance survives unrelated errors and an explicit Stop', 
   assert.match(c.renderSettings(data), /Reconnect Twitch in Settings &lt;saved&gt;/);
 });
 
+test('the account card shows the next automatic attempt or a direct reconnect action', () => {
+  const c = client();
+  const account = c.previewState().snapshot.account;
+  account.browserRenewal = {message:'Worker unavailable',retryAt:'2026-11-28T12:00:00Z'};
+  assert.match(c.renderAccountOverview(account),/Next attempt at/);
+  assert.doesNotMatch(c.renderAccountOverview(account),/Reconnect Twitch/);
+  account.browserRenewal = {message:'Browser closed',proofExpired:true};
+  account.reconnectRequired = true;
+  assert.match(c.renderAccountOverview(account),/data-action="connect".*Reconnect Twitch/);
+  account.method = 'android_tv';
+  assert.match(c.renderAccountOverview(account),/data-action="connect-tv".*Request a new TV code/);
+});
+
 test('TV campaign filters distinguish account inventory and public listings, including a reward-only outage', () => {
   const c = client();
   const data = c.previewState();

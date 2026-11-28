@@ -219,7 +219,7 @@ function renderTopbar() {
   let label = "Not connected";
   if (authenticated && active && snapshot.account.browserRenewal?.proofExpired) {
     tone = "is-waiting";
-    label = "Waiting for browser renewal";
+    label = snapshot.account.reconnectRequired ? "Twitch sign-in needs attention" : "Waiting for browser renewal";
   } else if (authenticated && active) {
     tone = "is-live";
     label = snapshot.currentChannel ? `Watching @${snapshot.currentChannel.name}` : "Looking for a channel";
@@ -275,7 +275,7 @@ function renderOverview(data) {
       : preparingLogin
         ? renderLoginPreparingHero(account)
         : account.method === "android_tv" ? renderTvRetryHero(account)
-        : renderWelcomeHero();
+        : account.state === "expired" ? renderLoginOptions() : renderWelcomeHero();
     return `
       <div class="page-stack">
         ${snapshot.error ? renderError(snapshot.error) : ""}
@@ -341,9 +341,15 @@ function renderAccountOverview(account, showSettings = true) {
     <span class="account-avatar" aria-hidden="true">${esc(initials)}</span>
     <div class="account-identity"><p>${ui.preview ? "Preview account" : account.browserRenewal?.proofExpired ? "Saved Twitch account" : "Signed in to Twitch"}</p>
       <h2>${esc(identity)}</h2><p>${esc(details)}</p>${account.capabilities?.renewal === "refresh_token" ? `<p>${esc(account.statusText)}</p>` : ""}
-      ${account.browserRenewal?.message ? `<p role="status">${esc(account.browserRenewal.message)}</p>` : ""}</div>
-    ${showSettings ? '<button class="tiny-button account-manage" data-view="settings" type="button">Account settings</button>' : ""}
+      ${account.browserRenewal?.message ? `<p role="status">${esc(account.browserRenewal.message)}${account.browserRenewal.retryAt ? ` Next attempt at ${esc(formatTime(account.browserRenewal.retryAt))}.` : ""}</p>` : ""}</div>
+    ${showSettings ? accountOverviewAction(account) : ""}
   </section>`;
+}
+
+function accountOverviewAction(account) {
+  if (!account.reconnectRequired) return '<button class="tiny-button account-manage" data-view="settings" type="button">Account settings</button>';
+  if (account.method === "android_tv") return '<button class="button button-primary" data-action="connect-tv" type="button">Request a new TV code</button>';
+  return '<button class="button button-primary" data-action="connect" type="button">Reconnect Twitch</button>';
 }
 
 function renderWelcomeHero() {
@@ -372,13 +378,13 @@ function renderWelcomeHero() {
 function renderLoginOptions() {
   return `<section class="hero"><div class="hero-copy">
     <p class="hero-kicker">Twitch sign-in</p><h2>Choose how to <em>connect.</em></h2>
+    <h3>Sign in with a code</h3>
+    <p>Approve a one-time Twitch code${ui.dashboardLoginAvailable ? " in the Docker browser or" : ""} on another device. The server renews the login after a restart using an encrypted refresh token.</p>
+    <p class="field-hint">This uses experimental Android TV access and public campaign discovery. Earning and unattended renewal still need live verification.</p>
+    <button class="button button-primary" data-action="connect-tv" type="button">Get a TV sign-in code</button>
     <h3>In this dashboard</h3>
-    <p>Sign in using the Docker browser. No desktop download or Node.js installation. Keep the browser service running for automatic renewal.</p>
-    ${ui.dashboardLoginAvailable ? '<a class="button button-primary" href="/browser-login.html">Open dashboard login</a>' : '<p class="field-hint">Enable the optional browser service on the Docker host:</p><p><code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code></p>'}
-    <h3>Experimental Android TV</h3>
-    <p>Open twitch.tv/activate on your phone or computer and approve a one-time code. The server checks your Twitch account and inventory. TV sign-in needs no browser service or desktop helper.</p>
-    <p class="field-hint">Campaign discovery uses a public catalog. Earning and unattended renewal are experimental.</p>
-    <button class="button button-quiet" data-action="connect-tv" type="button">Try experimental TV login</button>
+    <p>Use a Chromium web session for browser-only features such as channel restriction checks. No desktop download or Node.js installation.</p>
+    ${ui.dashboardLoginAvailable ? '<a class="button button-quiet" href="/browser-login.html">Open dashboard login</a>' : '<p class="field-hint">Enable the optional browser service on the Docker host:</p><p><code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code></p>'}
     <h3>On your desktop</h3>
     <p>Use Chrome, Edge, or Chromium in a separate temporary profile. Requires Node.js 22.4 or newer and the helper running on your computer.</p>
     <div class="hero-actions"><button class="button button-quiet" data-action="connect-helper" type="button">Use desktop helper</button><button class="button button-quiet" data-action="close-login-options" type="button">Back</button></div>
@@ -401,14 +407,16 @@ function renderTvRetryHero(account) {
 
 function renderLoginCodeHero(account) {
   const activationUrl = safeUrl(account.oauthUrl) || "https://www.twitch.tv/activate";
+  const dockerApproval = account.method === "android_tv" && ui.dashboardLoginAvailable;
   return `
     <section class="hero">
       <div class="hero-copy">
         <p class="hero-kicker">Action needed</p>
         <h2>Approve this <em>device code.</em></h2>
-        <p>Open Twitch activation in a new tab, sign in there, and enter the code shown here. This page updates as soon as approval completes.</p>
+        <p>${dockerApproval ? "Open the approval browser to enter this code in Docker. It uses Firefox first, with Chromium available if Firefox cannot start." : "Open Twitch activation and enter the code shown here."} This page updates when Twitch confirms your approval.</p>
         <div class="hero-actions">
-          <a class="button button-primary" href="${attr(activationUrl)}" target="_blank" rel="noopener noreferrer">Open Twitch activation</a>
+          ${dockerApproval ? '<button class="button button-primary" data-action="open-approval" type="button">Open approval browser</button>' : ""}
+          <a class="button ${dockerApproval ? "button-quiet" : "button-primary"}" href="${attr(activationUrl)}" target="_blank" rel="noopener noreferrer">Open Twitch activation</a>
           <button class="button button-quiet" data-action="replace-code" type="button">${account.method === "android_tv" ? "Request a new TV code" : "Request a new code"}</button>
           ${account.method === "android_tv" ? '<button class="button button-quiet" data-action="connect" type="button">Use browser login</button>' : ""}
         </div>
@@ -1112,6 +1120,7 @@ async function handleClick(event) {
     if (action === "connect") { ui.loginOptionsOpen = true; showView("overview"); }
     if (action === "close-login-options") { ui.loginOptionsOpen = false; render(); }
     if (action === "connect-tv") { await command("/api/auth/tv/start"); ui.loginOptionsOpen = false; showView("overview"); }
+    if (action === "open-approval" && await command("/api/auth/dashboard/activate")) window.location.assign("/browser-login.html?activation");
     if (action === "connect-helper") { await command("/api/auth/browser/start"); ui.loginOptionsOpen = false; showView("overview"); }
     if (action === "replace-code") await command(ui.data?.snapshot?.account?.method === "android_tv" ? "/api/auth/tv/start" : "/api/auth/replace");
     if (action === "start") await command("/api/miner/start");
@@ -1340,6 +1349,7 @@ async function command(path, body = {}, successMessage = "") {
     if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
     if (successMessage) toast(successMessage);
     await loadState();
+    return true;
   } finally {
     ui.pendingCommands.delete(commandKey);
   }

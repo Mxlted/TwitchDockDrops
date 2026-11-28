@@ -1,6 +1,8 @@
 // All input goes to the isolated Twitch browser. Nothing is stored in browser storage or logs.
 const byId = id => document.getElementById(id);
 const screen = byId('screen');
+const approvalRequested = window.location?.search === '?activation';
+let approval = approvalRequested;
 let sessionId = null, state = 'idle', inputQueue = Promise.resolve(), queued = 0, frameRunning = false, generation = 0, mutationBusy = false;
 const text = {
   idle:'Ready to open Twitch in the Docker browser.', starting:'Starting the browser…',
@@ -19,11 +21,19 @@ async function api(action, body) {
 function showError(message) { byId('error').textContent = message; byId('error').hidden = !message; }
 function paint(next) {
   state = next.state;
-  byId('status').textContent = text[state] || 'Browser service is unavailable.';
+  approval = next.id ? next.mode === 'activation' : approvalRequested;
+  byId('instructions').textContent = approval ? 'Enter your code on Twitch below and approve access. This page updates when Twitch confirms your account.' :
+    'Sign in on Twitch below, complete verification, then select Finish sign-in.';
+  byId('approvalCode').hidden = !approval || !next.userCode;
+  byId('userCode').textContent = approval ? next.userCode || '' : '';
+  byId('status').textContent = approval && state === 'interactive' ? 'Waiting for your approval on Twitch.' :
+    approval && state === 'ready' ? 'Connected. The server will renew this login. You can return to the dashboard.' :
+    text[state] || 'Browser service is unavailable.';
   byId('start').disabled = ['starting','interactive','capturing','unavailable'].includes(state);
-  byId('start').textContent = state === 'idle' ? 'Start sign-in' : 'Restart sign-in';
-  byId('finish').hidden = state !== 'interactive';
+  byId('start').textContent = approvalRequested ? 'Open approval browser' : state === 'idle' ? 'Start sign-in' : 'Restart sign-in';
+  byId('finish').hidden = approval || state !== 'interactive';
   byId('cancel').hidden = !['starting','interactive','capturing'].includes(state);
+  byId('cancel').disabled = !sessionId || sessionId === 'expired';
   byId('viewerPanel').hidden = state !== 'interactive';
   if (state !== 'interactive') { screen.removeAttribute('src'); byId('typing').value = ''; }
   showError(next.error || '');
@@ -40,6 +50,10 @@ async function poll() {
       sessionId = 'expired'; return;
     }
     if (sessionId === 'expired') return;
+    if (next.id && approvalRequested !== (next.mode === 'activation')) {
+      paint({state:'idle',error:'A different sign-in method is open. Return to the dashboard to continue that sign-in.'});
+      return;
+    }
     if (next.id) sessionId = next.id;
     paint(next);
     if (state === 'interactive') await frame();
@@ -71,7 +85,7 @@ function sendInput(body) {
 byId('start').addEventListener('click',async () => {
   generation++; mutationBusy = true;
   byId('start').disabled = true;
-  try { sessionId = null; await api('start',{}); paint({state:'starting'}); }
+  try { sessionId = null; await api(approvalRequested ? 'activate' : 'start',{}); paint({state:'starting'}); }
   catch (error) { byId('start').disabled = false; showError(error.message); }
   finally { generation++; mutationBusy = false; }
 });
@@ -83,7 +97,7 @@ byId('finish').addEventListener('click',async () => {
 });
 byId('cancel').addEventListener('click',async () => {
   generation++; mutationBusy = true;
-  try { await api('cancel',{}); sessionId = null; paint({state:'idle'}); } catch (error) { showError(error.message); }
+  try { await api('cancel',{id:sessionId}); sessionId = null; paint({state:'idle'}); } catch (error) { showError(error.message); }
   finally { generation++; mutationBusy = false; }
 });
 screen.addEventListener('click',event => {
@@ -108,7 +122,7 @@ byId('typing').addEventListener('input',event => {
   if (value && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)) sendInput({kind:'text',text:value});
 });
 byId('typing').addEventListener('keydown',event => {
-  if (event.key === 'Escape') { byId('finish').focus(); return; }
+  if (event.key === 'Escape') { byId(approval ? 'cancel' : 'finish').focus(); return; }
   if (['Enter','Backspace','Tab'].includes(event.key)) { event.preventDefault(); sendInput({kind:'key',key:event.key,shift:event.shiftKey}); }
 });
 document.querySelectorAll('[data-key]').forEach(button => button.addEventListener('click',() => sendInput({kind:'key',key:button.dataset.key,shift:false})));

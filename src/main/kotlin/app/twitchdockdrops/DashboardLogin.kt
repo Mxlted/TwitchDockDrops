@@ -1,7 +1,9 @@
 package app.twitchdockdrops
 
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
+import com.nathan.twitchdropsminer.android.data.model.LoginState
 import com.nathan.twitchdropsminer.android.runtime.LocalMinerRuntime
+import java.io.IOException
 import java.time.Duration
 import java.util.UUID
 import kotlinx.coroutines.*
@@ -17,19 +19,28 @@ import okhttp3.RequestBody.Companion.toRequestBody
 class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: Int = 8091) : AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycle = Mutex()
-    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+    private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .callTimeout(Duration.ofSeconds(5)).build()
     private var job: Job? = null
+    private var managedTicket: String? = null
+    @Volatile private var closing = false
     @Volatile private var status = View("", "idle", "")
-    private data class View(val id: String, val state: String, val error: String)
+    private data class View(val id: String, val state: String, val error: String, val approval: Long? = null)
 
     fun view(): JsonObject = status.let { view -> buildJsonObject {
         put("id", view.id); put("state", view.state); put("error", view.error)
+        view.approval?.let { generation ->
+            put("mode", "activation")
+            if (view.state in setOf("interactive", "starting")) {
+                runtime.tvApprovalAccount(generation)?.oauthCode?.let { put("userCode", it) }
+            }
+        }
     } }
 
     @Synchronized fun start(ticket: String) {
         job?.cancel()
         val id = UUID.randomUUID().toString()
+        managedTicket = ticket
         status = View(id, "starting", "")
         job = scope.launch {
             lifecycle.withLock {
@@ -38,10 +49,11 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
                     runtime.browserLoginStatus(ticket) // A superseded start must not open a browser.
                     request("start", buildJsonObject { put("id", id) })
                     var submitted = 0
+                    var acknowledgmentFailures = 0
                     while (isActive) {
                         val admission = runtime.browserLoginStatus(ticket)
                         if (admission == "failed") throw LoginFailure("Twitch rejected account or Drops verification. Retry dashboard sign-in, or use the desktop helper. Saved credentials were preserved.")
-                        val response = request("status")
+                        val response = workerStatus()
                         check(response["id"]?.jsonPrimitive?.content == id) { "Browser login was replaced." }
                         val state = response["state"]?.jsonPrimitive?.content
                         when (state) {
@@ -56,9 +68,17 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
                             runtime.submitBrowserSession(ticket, context)
                             submitted = sequence
                         }
-                        if (submitted > 0 && response["context"] is JsonObject && runtime.browserLoginStatus(ticket) == "ready" && state == "capturing") {
-                            request("accepted", buildJsonObject { put("id", id); put("sequence", submitted) })
+                        if (submitted > 0 && sequence == submitted && runtime.browserLoginStatus(ticket) == "ready") {
+                            // Release preserves a retained browser if its acknowledgment reply was lost.
                             accepted = true
+                            if (state == "capturing") {
+                                try { request("accepted", buildJsonObject { put("id", id); put("sequence", submitted) }) }
+                                catch (error: IOException) {
+                                    if (++acknowledgmentFailures >= 3) throw error
+                                    delay(750)
+                                    continue
+                                }
+                            } else check(state == "ready")
                             publish(id, "ready")
                             // Runtime owns both seed and retained-browser renewal, independently of the viewer.
                             return@withLock
@@ -72,8 +92,48 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
                 } finally {
                     withContext(NonCancellable) {
                         runCatching { request(if (accepted) "release" else "cancel", buildJsonObject { put("id", id) }) }
+                        if (!accepted && !closing) runtime.endManagedBrowserLogin(ticket)
                     }
                 }
+            }
+        }
+    }
+
+    @Synchronized fun startActivation() {
+        val generation = runtime.pendingTvApproval()
+        if (status.approval == generation && status.state in setOf("starting", "interactive")) return
+        job?.cancel()
+        managedTicket = null
+        val id = UUID.randomUUID().toString()
+        status = View(id, "starting", "", generation)
+        job = scope.launch {
+            lifecycle.withLock {
+                val owner = buildJsonObject { put("id", id) }
+                try {
+                    check(runtime.pendingTvApproval() == generation)
+                    request("activate", owner)
+                    while (isActive) {
+                        val account = runtime.tvApprovalAccount(generation)
+                        when {
+                            account?.state == LoginState.Verifying -> publish(id, "capturing")
+                            account?.isAuthenticated == true -> { publish(id, "ready"); break }
+                            account?.oauthCode == null -> throw LoginFailure("This sign-in code has closed. Return to the dashboard for a new code.")
+                            else -> {
+                                val response = workerStatus()
+                                check(response["id"]?.jsonPrimitive?.content == id)
+                                when (response["state"]?.jsonPrimitive?.content) {
+                                    "starting" -> publish(id, "starting")
+                                    "interactive" -> publish(id, "interactive")
+                                    else -> throw LoginFailure("The approval browser closed. You can still enter a valid code on twitch.tv/activate.")
+                                }
+                            }
+                        }
+                        delay(500)
+                    }
+                } catch (error: CancellationException) { throw error }
+                catch (error: LoginFailure) { publish(id, "failed", error.message.orEmpty()) }
+                catch (_: Exception) { publish(id, "failed", "The approval browser is unavailable. Open twitch.tv/activate on another device.") }
+                finally { withContext(NonCancellable) { runCatching { request("cancel", owner) } } }
             }
         }
     }
@@ -98,28 +158,53 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
     }
 
     @Synchronized private fun publish(id: String, state: String, error: String = "") {
-        if (status.id == id) status = View(id, state, error)
+        if (status.id == id) status = status.copy(state = state, error = error)
     }
 
     @Synchronized fun cancel() {
+        managedTicket = null
         status = View("", "idle", "")
         job?.cancel(); job = null
     }
 
+    suspend fun cancelView(id: String) {
+        val ticket = synchronized(this) {
+            require(id.isNotEmpty() && status.id == id) { "Login view expired." }
+            managedTicket.also { cancel() }
+        }
+        ticket?.let { runtime.endManagedBrowserLogin(it) }
+    }
+
+    private fun interactive(view: View): Boolean = view.state == "interactive" &&
+        (view.approval == null || runtime.tvApprovalAccount(view.approval)?.oauthCode != null)
+
     fun command(action: String, body: JsonObject) {
         val current = status
         require(body["id"]?.jsonPrimitive?.content == current.id && current.id.isNotEmpty()) { "Login view expired. Open it again." }
-        require(current.state == "interactive") { "The login browser is not accepting input." }
+        require(interactive(current) && (action != "finish" || current.approval == null)) { "The login browser is not accepting input." }
         request(action, body)
     }
 
     fun frame(id: String): String {
-        require(id == status.id && status.state == "interactive") { "Login view expired." }
+        val current = status
+        require(id == current.id && interactive(current)) { "Login view expired." }
         val response = request("frame")
-        require(response["id"]?.jsonPrimitive?.content == id && status.id == id && status.state == "interactive") { "Login view expired." }
+        require(response["id"]?.jsonPrimitive?.content == id && status.id == id && interactive(status)) { "Login view expired." }
         val data = response["image"]?.jsonPrimitive?.content ?: error("Missing frame")
         require(data.length <= 2_000_000 && data.matches(Regex("[A-Za-z0-9+/=]+")))
         return data
+    }
+
+    private suspend fun workerStatus(): JsonObject {
+        var failures = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            try { return request("status") }
+            catch (error: IOException) {
+                if (++failures >= 4) throw error
+                delay(250L * failures)
+            }
+        }
     }
 
     private fun request(action: String, body: JsonObject? = null): JsonObject {
@@ -127,6 +212,7 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
             .header("X-DockDrops-Internal", "1")
         if (body != null) request.post(body.toString().toRequestBody("application/json".toMediaType()))
         return http.newCall(request.build()).execute().use { response ->
+            if (response.code == 429 || response.code >= 500) throw IOException("Browser service temporarily unavailable.")
             check(response.isSuccessful) { "Browser service unavailable" }
             val bytes = response.body?.byteStream()?.use { it.readNBytes(2_100_001) } ?: error("Missing browser response")
             require(bytes.size <= 2_100_000)
@@ -135,6 +221,7 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
     }
 
     override fun close() {
+        closing = true
         cancel()
         runBlocking { withTimeoutOrNull(6_000) { scope.coroutineContext[Job]?.cancelAndJoin() } }
         http.dispatcher.executorService.shutdown()

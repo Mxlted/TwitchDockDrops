@@ -120,6 +120,14 @@ the surviving browser in the old network namespace. The dashboard may still load
 campaigns while browser renewal/control is unreachable. Restart both services to restore connectivity;
 retained-browser sessions then require sign-in again. This also applies after an app-container crash.
 
+For refresh-token renewal, choose **Connect Twitch → Get a TV sign-in code → Open approval browser**.
+Enter the displayed code on Twitch and approve access. Docker opens Firefox ESR first and falls back
+to Chromium if Firefox cannot start. You can also approve the code on your phone. The server confirms
+the account and inventory, closes the approval browser, and handles later renewal on its own. This
+option uses experimental TV campaign access.
+
+For a web session with browser-specific channel checks, use these steps.
+
 1. Open DockDrops, select **Connect Twitch → Open dashboard login → Start sign-in**.
 2. Sign in on Twitch in the displayed browser. Complete email or two-factor verification there.
    Click a field and type; mobile users can use **Mobile keyboard / paste** after selecting a field.
@@ -135,18 +143,20 @@ retained-browser sessions then require sign-in again. This also applies after an
    your computer can be closed while Docker keeps running.
 
 The service uses a temporary profile on a 512 MiB tmpfs, 256 MiB shared memory, a 1 GiB memory limit,
-and at most 256 processes. These are limits, not steady-state requirements. It uses Chromium/Xvfb.
+and at most 256 processes. Firefox and Chromium share this service's Xvfb installation.
 Optional SDK verification briefly runs a second browser with a separate temporary profile; both
 remain inside the same container limits. The retained-browser mode keeps one headed Chromium
 available between runtime-triggered renewals. It does not depend on a desktop helper or open dashboard.
-Both container browsers disable GPU acceleration so their overlapping software-rendering thread
+Both Chromium processes disable GPU acceleration so their overlapping software-rendering thread
 pools fit the existing process limit; no GPU device or additional permission is required.
 There is no Android emulator or remote desktop port. The login viewer relays screenshots, bounded
 text, pointer clicks, and navigation keys through the same-origin JVM API. It does not offer arbitrary
 browser commands, downloads, drag gestures, popup-based social sign-in, passkeys, or OS dialogs. Use the desktop fallback if a
-Twitch challenge requires those interactions. Firefox is not supported.
+Twitch challenge requires those interactions. The full web sign-in uses Chromium. Firefox handles TV code approval.
 
-**After upgrading, reconnect once through dashboard login.** Settings identifies the selected mode:
+Existing sessions with a refresh token or a saved Docker renewal cookie resume renewal after an
+upgrade. Check the account card for the active mode. A session that depended on a closed browser
+needs a new sign-in. Dashboard web login can save either of the following renewal modes.
 
 - **Restart-capable Docker renewal:** the independently verified SDK cookie is encrypted with the
   session, the interactive browser closes, and disposable browsers issue replacements. Keep the data
@@ -171,8 +181,8 @@ If Activity says **Browser proof expired**, check the account card in Overview o
 failure or an unreachable browser service keeps the saved sign-in and retries automatically.
 Use `docker compose -f compose.yaml -f compose.browser.yaml ps -a` to check both services.
 When browser access is restored, mining follows your last Start/Stop choice.
-If the notice says the Docker login browser is no longer available, use **Settings → Reconnect Twitch
-→ Open dashboard login**. Your game priorities and exclusions carry over. **Sign out & reset**
+If the notice says the Docker login browser is no longer available, select **Reconnect Twitch** on
+the account card and choose a sign-in method. Your game priorities and exclusions carry over. **Sign out & reset**
 clears them. Activity records when proof expires and when browser access returns.
 
 Container SDK issuance uses ordinary Chromium on a separate private virtual display. The image already
@@ -196,6 +206,8 @@ use the desktop helper; changing client IDs or disabling container protections d
    sends its context directly to this server. The JVM validates the account and both Drops queries
    before saving the encrypted session and loading campaigns.
 5. Leave the helper running. It periodically reopens its temporary profile to renew integrity proof.
+   Download a fresh copy when updating. It retries interrupted renewals while its pairing is valid and
+   checks whether the server already saved a submission if its reply was lost.
    Closing the dashboard is fine; closing the helper or sleeping its computer interrupts renewal.
 
 No password or access token is pasted into the dashboard. The helper needs no npm packages. To use a
@@ -204,8 +216,9 @@ specific browser, run `node login-helper.mjs "http://127.0.0.1:8080" "/path/to/b
 Twitch login. The helper deletes its temporary profile on normal exit; abrupt termination can leave
 a `dockdrops-login-*` folder in the operating system's temporary directory.
 
-After a server restart, helper failure, or expired proof, select **Reconnect Twitch** in Settings and
-run the helper again. New pairing, session reset, and server restart revoke the previous helper
+Keep the paired helper open. It retries a temporary outage and checks the dashboard for a saved
+submission before collecting again. If the helper has exited or its pairing ended, select
+**Reconnect Twitch** and run the helper again. New pairing, session reset, and server restart revoke the previous helper
 connection. The persisted session can be restored only within the captured proof's lifetime until
 renewal resumes. In this lightweight deployment, renewal requires the desktop helper.
 The upstream Python helper uses a different protocol and cannot connect here. Firefox is not supported
@@ -215,8 +228,10 @@ different VPN/proxy routes can cause server-side verification to fail.
 The previous HTTP 400 device-login error is avoided by using browser login. Switching client IDs
 cannot repair that old endpoint. Working saved Android sessions remain supported. Keep the session
 and its key; do not reset or delete the volume for temporary 403/integrity errors. Replacement keeps
-the previous credential until successful atomic save, and a failed replacement can restore it after
-restart. Explicit **Reset Twitch Session** still deletes it. Desktop-helper account acceptance, unattended
+the previous credential until successful atomic save. A canceled or failed dashboard web sign-in
+returns to the saved account. On the account card, a retry time means automatic recovery is scheduled.
+Use **Reconnect Twitch** if the retained browser or helper pairing has ended. **Reset Twitch Session**
+clears the saved login and selections. Desktop-helper account acceptance, unattended
 renewal, earning, and claims remain unverified; see [Project Status](./PROJECT_STATUS.md).
 
 The helper now skips unrelated GraphQL bodies and Chromium's discarded response-body error (`-32000`)
@@ -481,8 +496,9 @@ reader flow, zoom, touch ergonomics, both themes, and real-account states.
 
 ### Experimental TV login and recovery
 
-Browser login remains recommended. TV requires no browser companion or desktop helper for login or
-refresh-token renewal. After TV denial, expiry, or an inconclusive exchange, use **Request a new TV
+TV can be approved on another device or in the Docker approval browser. Refresh-token renewal runs
+in the JVM. A connection failure before sending the grant and an explicit rate limit both retry
+automatically. After TV denial, expiry, or an inconclusive exchange, use **Request a new TV
 code** to stay with TV, or **Use browser login** for the browser choices. A code is no longer shown
 after Twitch issues its token. Once you see **Twitch approved your code**, you can close the
 activation tab. The server has up to two minutes to verify the account and inventory, subject to
