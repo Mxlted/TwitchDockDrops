@@ -25,6 +25,7 @@ class SecureSessionStore(
     configuredKey: String? = null,
 ) {
     private val sessionFile = dataDirectory.resolve("session.enc")
+    private val discordFile = dataDirectory.resolve("discord-webhook.enc")
     private val keyFile = dataDirectory.resolve("session.key")
     private val secureRandom = SecureRandom()
     private val configuredKeyProvided = configuredKey != null
@@ -47,6 +48,24 @@ class SecureSessionStore(
             session.username?.let { put("username", it) }
             session.browserContext?.let { put("browserContext", it.toJson()) }
         }.toString().toByteArray(Charsets.UTF_8)
+        writeEncrypted(sessionFile, plainText)
+        loadStatus = PersistenceStatus(PersistenceFileState.Loaded)
+    }
+
+    @Synchronized
+    internal fun readDiscordWebhook(): String? {
+        if (Files.notExists(discordFile)) return null
+        require(Files.size(discordFile) <= 1024)
+        return readEncrypted(discordFile, "discord-webhook-v1").toString(Charsets.UTF_8)
+    }
+
+    @Synchronized
+    internal fun saveDiscordWebhook(url: String?) {
+        if (url == null) Files.deleteIfExists(discordFile)
+        else writeEncrypted(discordFile, url.toByteArray(Charsets.UTF_8), "discord-webhook-v1")
+    }
+
+    private fun writeEncrypted(file: Path, plainText: ByteArray, purpose: String? = null) {
         val initializationVector = ByteArray(12).also(secureRandom::nextBytes)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
@@ -54,14 +73,23 @@ class SecureSessionStore(
             SecretKeySpec(key, "AES"),
             GCMParameterSpec(128, initializationVector),
         )
+        purpose?.let { cipher.updateAAD(it.toByteArray(Charsets.UTF_8)) }
         val encrypted = cipher.doFinal(plainText)
         val envelope = byteArrayOf(1) + initializationVector + encrypted
         AtomicFiles.writeString(
-            sessionFile,
+            file,
             Base64.getEncoder().encodeToString(envelope),
             ownerOnly = true,
         )
-        loadStatus = PersistenceStatus(PersistenceFileState.Loaded)
+    }
+
+    private fun readEncrypted(file: Path, purpose: String? = null): ByteArray {
+        val envelope = Base64.getDecoder().decode(Files.readString(file).trim())
+        require(envelope.size > 29 && envelope[0] == 1.toByte()) { "Unsupported encrypted envelope." }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, envelope, 1, 12))
+        purpose?.let { cipher.updateAAD(it.toByteArray(Charsets.UTF_8)) }
+        return cipher.doFinal(envelope, 13, envelope.size - 13)
     }
 
     @Synchronized
@@ -71,19 +99,7 @@ class SecureSessionStore(
             require(Files.size(sessionFile) <= MaxSessionEnvelopeBytes) {
                 "Encrypted session exceeds the safe size limit."
             }
-            val envelope = Base64.getDecoder().decode(Files.readString(sessionFile).trim())
-            require(envelope.size > 29 && envelope[0] == 1.toByte()) { "Unsupported session envelope." }
-            val initializationVector = envelope.copyOfRange(1, 13)
-            val encrypted = envelope.copyOfRange(13, envelope.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(
-                Cipher.DECRYPT_MODE,
-                SecretKeySpec(key, "AES"),
-                GCMParameterSpec(128, initializationVector),
-            )
-            val root = Json.parseToJsonElement(
-                cipher.doFinal(encrypted).toString(Charsets.UTF_8),
-            ) as JsonObject
+            val root = Json.parseToJsonElement(readEncrypted(sessionFile).toString(Charsets.UTF_8)) as JsonObject
             StoredTwitchSession(
                 accessToken = root.requiredString("accessToken"),
                 clientId = root["clientId"]?.jsonPrimitive?.contentOrNull,

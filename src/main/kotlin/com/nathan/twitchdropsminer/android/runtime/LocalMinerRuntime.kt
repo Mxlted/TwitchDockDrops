@@ -95,6 +95,7 @@ class LocalMinerRuntime(
     private val twitchEvents: com.nathan.twitchdropsminer.android.data.twitch.TwitchEvents? = null,
     private val tvAuthenticationApi: TwitchApi? = null,
     private val browserLeaseRevoke: (suspend (String) -> Unit)? = null,
+    onDropClaimed: (Campaign, CampaignDrop) -> Unit = { _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val runtimeCommands = CoroutineChannel<RuntimeCommand>(capacity = 32)
@@ -122,7 +123,9 @@ class LocalMinerRuntime(
     @Volatile private var miningRunGeneration = 0L
     @Volatile private var inventoryRefreshRunGeneration = 0L
     private var dropsClaimedThisSession = 0
-    private val claimHistory = com.nathan.twitchdropsminer.android.data.local.ClaimHistoryStore(secureSessionStore.dataDirectory, claimFailureCooldown, clock)
+    private val claimHistory = com.nathan.twitchdropsminer.android.data.local.ClaimHistoryStore(
+        secureSessionStore.dataDirectory, claimFailureCooldown, onDropClaimed, clock,
+    )
     fun claimHistoryJson(): String {
         val account = snapshot.value.account
         check(account.isAuthenticated) { "Connect Twitch to view claim history." }

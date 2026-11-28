@@ -492,6 +492,21 @@ Reverse proxies must configure external trusted hosts and origins explicitly.
 
 ## Persistence
 
+### Discord claim notifications
+
+After the claim history file commits a new claim or reconciles a pending intent as claimed, it
+passes public campaign and reward metadata to a bounded worker. An already-claimed Twitch reply,
+an imported historical reward and a repeated inventory observation are silent. A failed history
+write produces no notification. Delivery is best effort and leaves the recorded claim intact.
+The worker sends one request at a time, keeps up to 32 pending alerts, and cancels stale work when
+the destination changes. A rate-limited destination stays on cooldown. The application never
+downloads reward artwork for notifications.
+
+The dashboard uses same-origin JSON POSTs under `/api/notifications/discord/`. `save` accepts a
+single `url` and acknowledges the encrypted write. `remove` and `test` accept an empty object.
+`test` returns HTTP 202 after queueing. `server.discord` in state and events contains the
+`configured` flag and a fixed `delivery` value. Delivery status is local to the current process.
+
 ### Experimental TV authentication, claim recovery, and event updates
 
 The server derives `SessionCapabilities` from the stored protocol identity: browser context,

@@ -100,6 +100,21 @@ test('logged-out experimental login choice and keyboard dialog cancellation', as
   await expect(page.getByRole('button', {name:'Reset settings', exact:true})).toBeFocused();
 });
 
+test('Discord settings keep an unsaved secret through state updates and clear it on Escape', async ({page}) => {
+  await page.goto('/?preview=active#settings');
+  const opener = page.getByRole('button', {name:'Add webhook'});
+  await opener.click();
+  const input = page.getByLabel('Channel webhook URL');
+  await input.fill('https://discord.com/api/webhooks/123/synthetic-only');
+  await page.evaluate(() => { ui.data.snapshot.currentTask = 'Changed'; render(); });
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue(/synthetic-only$/);
+  await page.keyboard.press('Escape');
+  await expect(opener).toBeFocused();
+  await opener.click();
+  await expect(input).toHaveValue('');
+});
+
 test('replacement TV code keeps its identity without contacting OAuth', async ({page}) => {
   await page.goto('/?preview=code');
   const fixture = await page.evaluate(() => previewState());

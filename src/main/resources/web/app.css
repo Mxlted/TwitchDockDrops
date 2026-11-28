@@ -2092,6 +2092,12 @@ input[type="range"]::-moz-range-thumb {
   justify-content: center;
 }
 
+#discordForm { display: grid; gap: 12px; text-align: left; }
+#discordForm label { font-size: 14px; color: var(--ink); }
+#discordUrl { width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--paper); color: var(--ink); }
+#discordError:empty { display: none; }
+#discordError { color: var(--danger-ink); }
+
 /* Toasts ----------------------------------------------------------------- */
 
 .toast-region {

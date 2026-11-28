@@ -104,6 +104,17 @@ without `.env`; the supplied example changes host publication to `0.0.0.0` for e
 
 ## Outbound token boundary
 
+Discord notifications use a separate HTTP client. The only accepted destination is an HTTPS
+channel webhook at `discord.com/api/webhooks/<id>/<token>`. URL modifiers and redirects are
+rejected. A one-shot POST suppresses mentions and sends game, campaign and reward text, optionally
+with a public image on Twitch's static CDN. The HTTP client sends no Twitch credentials, and
+delivery status omits the Discord URL and response body.
+
+The webhook is an encrypted, owner-only file in the app volume using the session key and distinct
+AES-GCM associated data. The dashboard accepts a replacement through a write-only input. Its
+public status shows only configuration and delivery state. An unreadable file is preserved until
+the operator restores the key or explicitly removes the webhook. Saving a URL does not send a message.
+
 Experimental Android TV device login uses its own fixed client identity and TV Origin/user agent.
 The centralized session capability policy derives from stored protocol identity, not UI labels or
 token presence. Its public projection omits client IDs, tokens, headers, device secrets and browser

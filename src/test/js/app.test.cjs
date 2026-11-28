@@ -18,6 +18,20 @@ function client(fetch = () => { throw new Error('Unexpected request'); }) {
   return context.client;
 }
 
+test('dashboard login is the first enabled browser choice and Discord settings expose only actions', () => {
+  const c = client();
+  c.ui.dashboardLoginAvailable = true;
+  const options = c.renderLoginOptions();
+  assert.ok(options.indexOf('Open dashboard login') < options.indexOf('Get a TV sign-in code'));
+  assert.match(options,/class="button button-primary" href="\/browser-login.html"/);
+  const data = c.previewState();
+  data.server.discord = {configured:true, delivery:'test_sent', url:'secret-should-not-render'};
+  const settings = c.renderSettings(data);
+  assert.match(settings,/Test message delivered/);
+  assert.match(settings,/Remove webhook/);
+  assert.doesNotMatch(settings,/secret-should-not-render/);
+});
+
 test('browser renewal guidance survives unrelated errors and an explicit Stop', () => {
   const c = client();
   const data = c.previewState();
@@ -181,7 +195,7 @@ test('login choices explain optional Docker setup and retain desktop fallback', 
   assert.match(c.renderLoginOptions(), /Use desktop helper/);
   c.ui.dashboardLoginAvailable = true;
   assert.match(c.renderLoginOptions(), /href="\/browser-login.html"/);
-  assert.match(c.renderLoginOptions(), /No desktop download/);
+  assert.match(c.renderLoginOptions(), /Sign in to Twitch in Docker/);
   assert.doesNotMatch(c.renderLoginOptions(), /docker compose/);
 });
 

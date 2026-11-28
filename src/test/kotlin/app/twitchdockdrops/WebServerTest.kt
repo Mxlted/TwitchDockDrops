@@ -149,6 +149,7 @@ class WebServerTest {
     private lateinit var logs: LogRepository
     private lateinit var runtime: LocalMinerRuntime
     private lateinit var server: WebServer
+    private lateinit var discord: DiscordNotifications
     private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
     private var categoryLookup: suspend (String, String?) -> TwitchCategoryPage = { _, _ -> TwitchCategoryPage(listOf(TwitchCategory("42", "Future Game"))) }
 
@@ -156,15 +157,20 @@ class WebServerTest {
     fun startServer() {
         settings = SettingsRepository(directory)
         logs = LogRepository(directory)
+        val secure = SecureSessionStore(directory, Base64.getEncoder().encodeToString(ByteArray(32) { 7 }))
+        discord = DiscordNotifications(secure, OkHttpClient.Builder().addInterceptor {
+            throw java.io.IOException("Synthetic delivery failure")
+        }.build())
         runtime = LocalMinerRuntime(
             settings,
-            SecureSessionStore(directory, Base64.getEncoder().encodeToString(ByteArray(32) { 7 })),
+            secure,
             logs,
             NoopTwitchApi,
             OnlineNetwork,
         )
         server = WebServer(
             port = 0,
+            discord = discord,
             runtime = runtime,
             settingsRepository = settings,
             logRepository = logs,
@@ -178,8 +184,34 @@ class WebServerTest {
     @AfterTest
     fun stopServer() {
         server.close()
+        discord.close()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
+    }
+
+    @Test fun `Discord settings enforce origin and publish only connection status`() {
+        val base = "/api/notifications/discord"
+        val secret = "https://discord.com/api/webhooks/42/fixture_discord_token"
+        val body = """{"url":"$secret"}"""
+        execute("$base/save", "POST", body, origin = "https://other.example").use { assertEquals(403, it.code) }
+        execute("$base/save", "POST", """{"url":"https://example.test/private"}""").use { assertEquals(400, it.code) }
+        execute("$base/save", "POST", """{"url":"$secret","extra":true}""").use { assertEquals(400, it.code) }
+        execute("$base/save", "POST", """{"$secret":true}""").use {
+            assertEquals(400, it.code)
+            assertFalse("fixture_discord_token" in it.body!!.string())
+        }
+        execute("$base/save", "POST", body).use { assertEquals(200, it.code) }
+        execute("/api/state").use {
+            val state = it.body!!.string()
+            assertTrue(Json.parseToJsonElement(state).jsonObject.getValue("server").jsonObject.getValue("discord")
+                .jsonObject.getValue("configured").jsonPrimitive.content.toBoolean())
+            assertFalse("fixture_discord_token" in state)
+        }
+        execute("$base/test", "GET").use { assertEquals(405, it.code) }
+        execute("$base/test", "POST", "{}").use { assertEquals(202, it.code) }
+        execute("$base/remove", "POST", "{}").use { assertEquals(200, it.code) }
+        execute("$base/test", "POST", "{}").use { assertEquals(409, it.code) }
+        assertEquals(DiscordStatus(), discord.status)
     }
 
     @Test

@@ -12,6 +12,30 @@ class ClaimHistoryStoreTest {
     private val drop = CampaignDrop("d", "Reward", 30, 30, 1f, false, true, emptyList(), claimId = "instance", claimEvidenceKnown = true)
     private val campaign = Campaign("c", "Campaign", "Game", drops = listOf(drop))
 
+    @Test fun `claim notifications follow committed transitions once and skip old inventory`() {
+        val notices = mutableListOf<String>()
+        fun open() = ClaimHistoryStore(directory, onClaimed = { _, item -> notices += item.id })
+        val history = open()
+        history.reconcile("42", listOf(campaign.copy(drops = listOf(drop.copy(id = "old", isClaimed = true)))))
+        history.confirm("42", campaign, drop.copy(id = "already"), newlyClaimed = false)
+        history.begin("42", campaign, drop)
+        history.confirm("42", campaign, drop)
+        val pending = drop.copy(id = "pending")
+        history.begin("42", campaign, pending)
+        val restored = open()
+        val inventory = listOf(campaign.copy(drops = listOf(drop.copy(isClaimed = true), pending.copy(isClaimed = true))))
+        restored.reconcile("42", inventory)
+        restored.reconcile("42", inventory)
+        restored.confirm("42", campaign, pending)
+        assertEquals(listOf("d", "pending"), notices)
+    }
+
+    @Test fun `a failed notification leaves the confirmed claim intact`() {
+        val history = ClaimHistoryStore(directory, onClaimed = { _, _ -> throw IllegalStateException("delivery failed") })
+        history.confirm("42", campaign, drop)
+        assertContains(ClaimHistoryStore(directory).view("42"), "confirmed")
+    }
+
     @Test fun `intent survives restart and incomplete inventory cannot release it`() {
         val store = ClaimHistoryStore(directory)
         store.begin("42", campaign, drop)

@@ -87,6 +87,12 @@ function showView(view) {
 }
 
 async function boot() {
+  const discordDialog = document.querySelector("#discordDialog");
+  discordDialog.addEventListener("close", () => {
+    document.querySelector("#discordForm").reset();
+    document.querySelector("#discordError").textContent = "";
+    app.querySelector('[data-action="discord-edit"]')?.focus({preventScroll:true});
+  });
   ui.view = viewFromHash();
   renderThemeToggle();
   if (ui.preview) {
@@ -378,13 +384,13 @@ function renderWelcomeHero() {
 function renderLoginOptions() {
   return `<section class="hero"><div class="hero-copy">
     <p class="hero-kicker">Twitch sign-in</p><h2>Choose how to <em>connect.</em></h2>
+    <h3>In this dashboard</h3>
+    <p>Sign in to Twitch in Docker for full web access. Chromium handles sign-in and automatic renewal.</p>
+    ${ui.dashboardLoginAvailable ? '<a class="button button-primary" href="/browser-login.html">Open dashboard login</a>' : '<p class="field-hint">Enable the browser service on the Docker host.</p><p><code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code></p>'}
     <h3>Sign in with a code</h3>
     <p>Approve a one-time Twitch code${ui.dashboardLoginAvailable ? " in the Docker browser or" : ""} on another device. The server renews the login after a restart using an encrypted refresh token.</p>
     <p class="field-hint">This uses experimental Android TV access and public campaign discovery. Earning and unattended renewal still need live verification.</p>
-    <button class="button button-primary" data-action="connect-tv" type="button">Get a TV sign-in code</button>
-    <h3>In this dashboard</h3>
-    <p>Use a Chromium web session for browser-only features such as channel restriction checks. No desktop download or Node.js installation.</p>
-    ${ui.dashboardLoginAvailable ? '<a class="button button-quiet" href="/browser-login.html">Open dashboard login</a>' : '<p class="field-hint">Enable the optional browser service on the Docker host:</p><p><code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code></p>'}
+    <button class="button button-quiet" data-action="connect-tv" type="button">Get a TV sign-in code</button>
     <h3>On your desktop</h3>
     <p>Use Chrome, Edge, or Chromium in a separate temporary profile. Requires Node.js 22.4 or newer and the helper running on your computer.</p>
     <div class="hero-actions"><button class="button button-quiet" data-action="connect-helper" type="button">Use desktop helper</button><button class="button button-quiet" data-action="close-login-options" type="button">Back</button></div>
@@ -946,6 +952,24 @@ function renderActivity(data) {
 
 /* Settings ---------------------------------------------------------------- */
 
+function renderDiscordSettings(discord = {}) {
+  const messages = {
+    testing:"Sending test message…", test_sent:"Test message delivered.", sent:"Last claim alert delivered.",
+    limited:"Discord rate-limited delivery. New alerts resume after its cooldown.",
+    busy:"The notification queue is full.", failed:"Delivery failed. Check the webhook and send a test.",
+    unreadable:"The saved webhook could not be opened. Restore the encryption key or remove the webhook.",
+  };
+  return `<section class="soft-card section-card" aria-labelledby="discordHeading">
+    <h2 id="discordHeading">Discord notifications</h2>
+    <p class="field-hint">${discord.configured ? "Connected. Confirmed Drop claims are sent to your Discord channel." : "Connect a channel webhook to receive confirmed Drop claims."}</p>
+    ${messages[discord.delivery] ? `<p role="status">${esc(messages[discord.delivery])}</p>` : ""}
+    <div class="card-actions actions-spaced">
+      ${discord.delivery !== "unreadable" ? `<button class="button button-quiet" data-action="discord-edit" type="button">${discord.configured ? "Replace webhook" : "Add webhook"}</button>` : ""}
+      ${discord.configured ? `<button class="button button-quiet" data-action="discord-test" type="button" ${discord.delivery === "testing" ? "disabled" : ""}>Send test message</button>` : ""}
+      ${discord.configured || discord.delivery === "unreadable" ? '<button class="button button-quiet" data-action="discord-remove" type="button">Remove webhook</button>' : ""}
+    </div></section>`;
+}
+
 function renderSettings(data) {
   const settings = data.settings;
   const snapshot = data.snapshot;
@@ -980,6 +1004,7 @@ function renderSettings(data) {
           <div class="card-actions actions-spaced">${snapshot.account.method === "android_tv" ? '<button class="button button-primary" data-action="connect-tv" type="button">Request a new TV code</button>' : ""}<button class="button button-quiet" data-action="connect" type="button">${linkIcon()} ${snapshot.account.method === "android_tv" ? "Use browser login" : authenticated ? "Reconnect Twitch" : "Connect Twitch"}</button></div>
         </section>
       </div>
+      ${renderDiscordSettings(data.server.discord)}
       <section class="soft-card section-card">
         <h2>Reward filters</h2>
         <p class="field-hint">Types are Twitch distribution metadata. Leave all unchecked to allow every type. Required prerequisites remain eligible; name exclusions block their dependent rewards. Open Reward Campaigns are view-only.</p>
@@ -1109,6 +1134,17 @@ async function handleClick(event) {
   if (!button) return;
   const action = button.dataset.action;
   try {
+    if (action === "discord-edit") {
+      if (!ui.pendingCommands.has("/api/notifications/discord/save")) document.querySelector("#discordDialog").showModal();
+      return;
+    }
+    if (action === "discord-cancel") { document.querySelector("#discordDialog").close(); return; }
+    if (action === "discord-test") { await command("/api/notifications/discord/test", {}, "Test message queued"); return; }
+    if (action === "discord-remove") {
+      if (await ask("Remove Discord webhook?", "This stops claim notifications to the saved channel.", "Remove webhook"))
+        await command("/api/notifications/discord/remove", {}, "Discord webhook removed");
+      return;
+    }
     if (action === "toggle-theme") toggleTheme();
     if (action === "save-reward-filters") {
       const excludedRewardNames = document.querySelector("#excludedRewardNames").value.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
@@ -1247,6 +1283,18 @@ async function addGamePriority(gameName) {
 }
 
 async function handleSubmit(event) {
+  if (event.target.id === "discordForm") {
+    event.preventDefault();
+    const submit = event.target.querySelector('[type="submit"]');
+    submit.disabled = true;
+    try {
+      const url = document.querySelector("#discordUrl").value.trim();
+      if (await command("/api/notifications/discord/save", {url}, "Discord webhook saved"))
+        document.querySelector("#discordDialog").close();
+    } catch (error) { document.querySelector("#discordError").textContent = error.message; }
+    finally { submit.disabled = false; }
+    return;
+  }
   if (event.target.id !== "gamePriorityForm") return;
   event.preventDefault();
   try {
@@ -1336,12 +1384,13 @@ async function command(path, body = {}, successMessage = "") {
     toast("Preview mode is read-only. Remove ?preview=1 to control the miner.");
     return;
   }
-  const commandKey = `${path}:${JSON.stringify(body)}`;
+  const commandKey = path === "/api/notifications/discord/save" ? path : `${path}:${JSON.stringify(body)}`;
   if (ui.pendingCommands.has(commandKey)) return;
   ui.pendingCommands.add(commandKey);
   try {
     const response = await fetch(path, {
       method: path === "/api/settings" ? "PUT" : "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify(body),
     });

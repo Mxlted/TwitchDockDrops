@@ -38,6 +38,7 @@ you care about, and leave the miner to handle the rest.
   still be claimed.
 - **Claim history and recovery:** saves account-specific history and pending intent, reconciling uncertain
   claims with Twitch inventory after interruptions.
+- **Discord notifications:** connect a channel webhook in Settings to receive confirmed Drop claims.
 - **Individual reward filters:** choose observed reward types and exclude reward names while preserving
   prerequisites needed for selected rewards. Blocked chains show a reason.
 - **Pick up after restarts:** restores your encrypted login, preferences, priorities, and saved
@@ -85,10 +86,9 @@ the [Operator Guide](./OPERATIONS.md#network-access) for loopback-only and rever
 ## Start farming in three steps
 
 1. Select **Connect Twitch** in the dashboard.
-2. For a session that renews with a refresh token, choose **Get a TV sign-in code**. Select **Open
-   approval browser** to approve in Firefox inside Docker, or enter the code on another device. This
-   uses experimental TV access. For web account features such as channel restriction checks, choose
-   **Open dashboard login → Start sign-in**, complete verification in Chromium, and select **Finish sign-in**.
+2. Choose **Open dashboard login → Start sign-in**, complete verification in Chromium, and select
+   **Finish sign-in**. The server handles automatic web renewal. For optional experimental TV access,
+   choose **Get a TV sign-in code** and approve the code in the Docker browser or on another device.
 3. Choose game priorities or leave Auto Mode in charge, then start the miner.
 
 Twitch Dock Drops refreshes your campaigns, chooses an eligible live channel, reports watch progress,
@@ -104,6 +104,8 @@ If browser access expires while watching, the account card shows the next retry 
 **Reconnect Twitch**. Reconnecting keeps your game priorities, exclusions, and saved Start/Stop choice.
 Canceling an unfinished web sign-in restores the previously saved login, if available.
 See [browser login](./OPERATIONS.md#browser-login) for setup and troubleshooting.
+To receive claim alerts, open **Settings → Discord notifications → Add webhook**. Save the channel's
+webhook URL, then select **Send test message** to check delivery. [Discord setup](./OPERATIONS.md#discord-notifications)
 For Debian running inside Proxmox LXC, see the [LXC setup notes](./OPERATIONS.md#debian-docker-inside-proxmox-lxc).
 
 ## The dashboard

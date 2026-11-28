@@ -116,6 +116,19 @@
       </button>
     </nav>
 
+    <dialog id="discordDialog" class="confirm-dialog" aria-labelledby="discordTitle">
+      <form id="discordForm" method="dialog" autocomplete="off">
+        <h2 id="discordTitle">Discord notifications</h2>
+        <label for="discordUrl">Channel webhook URL</label>
+        <input id="discordUrl" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="300" required>
+        <p id="discordError" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="button button-quiet" type="button" data-action="discord-cancel">Cancel</button>
+          <button class="button button-primary" type="submit">Save webhook</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="confirmDialog" class="confirm-dialog">
       <form method="dialog">
         <div class="dialog-icon" aria-hidden="true">?</div>

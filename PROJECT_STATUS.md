@@ -3,6 +3,31 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Discord claim alerts and dashboard sign-in choices - 2026-11-28
+
+Settings supports saving, testing, replacing and removing an encrypted Discord channel webhook.
+Alerts follow successful claim-history writes, including pending claims later confirmed by Twitch.
+Previously claimed inventory is imported silently. Repeated observations and a service restart
+do not resend recorded confirmations. A notification failure leaves the claim recorded.
+
+**Open dashboard login** is the primary choice when the browser service is enabled. Regular web
+sign-in and automatic web renewal use Chromium. Firefox is available for optional device-code
+approval. The regular web flow does not transfer a signed-in session between browser engines.
+
+Gradle 9.5.1 on JDK 21 passed **347 JVM tests** across 34 suites and built the distribution.
+The Node suite passed **73 tests**, with two POSIX-only cases skipped on Windows. All three changed
+scripts passed syntax checks. All **32 Playwright checks** passed across desktop and mobile in both
+themes, including preservation and clearing of an unsaved webhook. The Discord delivery fixtures
+used local HTTP responses. All 108 server upload files matched their sources by SHA-256. The base
+and browser-enabled Compose configurations validated with defaults and with `.env.example`.
+The app image built from the bundle and passed its health check on a disposable internal network.
+The browser companion started on the same network. Both containers recorded zero restarts.
+No live Discord webhook or Twitch account was used.
+
+The remaining operator checks are delivery to the intended Discord channel, a new claim from a
+real account, and manual use of the webhook form on desktop and mobile in both themes. Twitch
+web sign-in, natural renewal and mining resumption still need a real-account check.
+
 ## Login recovery and Firefox device approval - 2026-11-28
 
 - The account card shows when Docker will retry browser renewal or when Twitch needs another sign-in.

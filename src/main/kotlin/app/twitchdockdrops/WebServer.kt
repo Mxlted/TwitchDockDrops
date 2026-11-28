@@ -55,6 +55,7 @@ class WebServer(
     private val maxSseClients: Int = DefaultMaxSseClients,
     private val categorySearch: CategorySearch? = null,
     private val dashboardLogin: DashboardLogin? = null,
+    private val discord: DiscordNotifications? = null,
 ) : AutoCloseable {
     private val stateJson = StateJson()
     private val requestTrust = TrustedRequestPolicy(trustedHosts, trustedOrigins, allowLanAccess)
@@ -281,6 +282,26 @@ class WebServer(
             throw RequestException(405, "Method not allowed.")
         }
         return when (path) {
+            "/api/notifications/discord/save", "/api/notifications/discord/remove", "/api/notifications/discord/test" -> {
+                val notifications = discord ?: throw RequestException(503, "Discord notifications are unavailable.")
+                when (path.substringAfterLast('/')) {
+                    "save" -> {
+                        body.onlyFields("url")
+                        val url = body.requiredString("url", 300)
+                        if (!DiscordNotifications.validUrl(url)) throw RequestException(400, "Enter a Discord channel webhook URL.")
+                        if (notifications.status.delivery == DiscordDelivery.UNREADABLE) throw RequestException(409, "Remove the unreadable webhook before saving another.")
+                        notifications.configure(url)
+                        false
+                    }
+                    "remove" -> { body.noFields(); notifications.configure(null); false }
+                    else -> {
+                        body.noFields()
+                        if (!notifications.status.configured) throw RequestException(409, "Save a Discord webhook first.")
+                        if (!notifications.test()) throw RequestException(429, "Wait before sending another test message.")
+                        true
+                    }
+                }
+            }
             "/api/auth/tv/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startTvAuthentication(); true }
             "/api/auth/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startAuthentication(); true }
             "/api/auth/browser/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startBrowserAuthentication(); true }
@@ -445,12 +466,14 @@ class WebServer(
     }
 
     private fun currentStateSource() = StateSource(
+        discord = discord?.status ?: DiscordStatus(),
         snapshot = runtime.snapshot.value,
         settings = settingsRepository.settings.value,
         logs = logRepository.entries.value,
     )
 
     private fun currentState(source: StateSource = currentStateSource()): String = stateJson.encode(
+        discord = source.discord,
         snapshot = source.snapshot,
         settings = source.settings,
         logs = source.logs,
@@ -559,6 +582,9 @@ private const val EventStateCheckMillis = 2_000L
 private const val EventKeepAliveNanos = 15_000_000_000L
 
 private val MutationRoutes = setOf(
+    "/api/notifications/discord/save",
+    "/api/notifications/discord/remove",
+    "/api/notifications/discord/test",
     "/api/auth/browser/start",
     "/api/auth/tv/start",
     "/api/auth/start",
@@ -581,6 +607,7 @@ private val MutationRoutes = setOf(
 )
 
 private data class StateSource(
+    val discord: DiscordStatus,
     val snapshot: RuntimeSnapshot,
     val settings: AppSettings,
     val logs: List<LocalLogEntry>,
@@ -690,8 +717,7 @@ private fun HttpExchange.respondError(status: Int, message: String) {
 private fun JsonObject.noFields() = onlyFields()
 
 private fun JsonObject.onlyFields(vararg allowed: String) {
-    val unknown = keys - allowed.toSet()
-    if (unknown.isNotEmpty()) throw RequestException(400, "Unknown request field: ${unknown.sorted().first()}.")
+    if (keys.any { it !in allowed }) throw RequestException(400, "Unknown request field.")
 }
 
 private fun JsonObject.requiredString(key: String, maxLength: Int): String {

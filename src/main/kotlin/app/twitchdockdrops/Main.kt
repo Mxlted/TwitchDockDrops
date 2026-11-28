@@ -19,6 +19,7 @@ fun main() {
 
     val settingsRepository = SettingsRepository(environment.dataDirectory)
     val sessionStore = SecureSessionStore(environment.dataDirectory, environment.sessionKey)
+    val discord = DiscordNotifications(sessionStore)
     val logRepository = LogRepository(environment.dataDirectory)
     val httpClient = OkHttpClient.Builder()
         .callTimeout(Duration.ofMinutes(2))
@@ -38,6 +39,7 @@ fun main() {
         networkStatusProvider = networkStatusProvider,
         browserRenewal = browserRenewal?.let { client -> { context, userId -> client.renew(context, userId) } },
         browserLeaseRevoke = browserRenewal?.let { client -> { lease -> client.revoke(lease) } },
+        onDropClaimed = discord::claimed,
     )
 
     runBlocking {
@@ -50,6 +52,7 @@ fun main() {
 
     val dashboardLogin = if (environment.dashboardLogin) DashboardLogin(runtime) else null
     val webServer = WebServer(
+        discord = discord,
         dashboardLogin = dashboardLogin,
         categorySearch = TwitchCategorySearch(httpClient),
         port = environment.port,
@@ -70,6 +73,7 @@ fun main() {
             runBlocking { runtime.stopMiningAndJoin(shutdown = true) }
             browserRenewal?.close()
             webServer.close()
+            discord.close()
             networkStatusProvider.close()
             httpClient.connectionPool.evictAll()
             httpClient.dispatcher.executorService.shutdown()

@@ -43,6 +43,7 @@ class StateJson(
         snapshot: RuntimeSnapshot,
         settings: AppSettings,
         logs: List<LocalLogEntry>,
+        discord: DiscordStatus = DiscordStatus(),
     ): String {
         val now = Instant.now()
         return json.encodeToString(
@@ -50,6 +51,10 @@ class StateJson(
             buildJsonObject {
                 putJson("server") {
                     put("version", "0.1.0")
+                    putJson("discord") {
+                        put("configured", discord.configured)
+                        put("delivery", discord.delivery.name.lowercase())
+                    }
                     put("now", now.toString())
                     put("uptimeSeconds", Duration.between(startedAt, now).seconds.coerceAtLeast(0))
                 }

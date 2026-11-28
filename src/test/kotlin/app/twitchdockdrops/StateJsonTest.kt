@@ -24,6 +24,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class StateJsonTest {
+    @Test fun `Discord webhook settings serialize only configuration and delivery status`() {
+        val status = DiscordStatus(true, DiscordDelivery.TEST_SENT)
+        val encoded = StateJson().encode(RuntimeSnapshot(), AppSettings(), emptyList(), status)
+        val discord = Json.parseToJsonElement(encoded).jsonObject.getValue("server").jsonObject.getValue("discord").jsonObject
+        assertEquals(setOf("configured", "delivery"), discord.keys)
+        assertEquals("true", discord.getValue("configured").toString())
+        assertEquals("test_sent", discord.getValue("delivery").jsonPrimitive.content)
+    }
+
     @Test fun `browser renewal exposes only its notice recovery action and retry time`() {
         for (notice in BrowserRenewalNotice.entries) {
             val account = LoginSession(LoginState.LoggedIn, "Connected", method = "browser",

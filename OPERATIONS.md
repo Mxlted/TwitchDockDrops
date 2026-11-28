@@ -251,6 +251,24 @@ continues to use regular browser captures and must stay running. Every accepted 
 the server's account, Inventory, and Campaigns checks. Upstream documents the distinction in its
 [authentication investigation](https://github.com/rangermix/TwitchDropsMiner/issues/118).
 
+## Discord notifications
+
+In the destination Discord channel, open **Edit Channel → Integrations → Webhooks**, create a
+webhook, and copy its URL. In DockDrops, open **Settings → Discord notifications → Add webhook**,
+paste the URL and select **Save webhook**. **Send test message** sends one message to the saved
+channel. The status in Settings reports whether Discord accepted it.
+
+Confirmed claims include the game, campaign and reward names. A pending claim later confirmed by
+inventory also sends an alert. Importing previously claimed rewards into history is silent.
+Delivery runs independently of mining. A failed delivery is visible in Settings. Discord rate
+limits pause delivery for the indicated cooldown. Alerts missed while offline or rate-limited
+are available in Claim history.
+
+**Replace webhook** changes the destination. **Remove webhook** stops notifications on this host.
+The destination applies to accounts used on this host until you remove it. Back up the volume and
+its encryption key together. If the saved webhook cannot be read, restore the key or explicitly
+remove the saved webhook before adding another. [Discord webhook documentation](https://docs.discord.com/developers/resources/webhook)
+
 ## Everyday commands
 
 ```bash
@@ -354,6 +372,7 @@ A nonnumeric, nonblank `TWITCH_DROPS_PORT` is a startup error. Do not store a re
 The `twitch-dock-drops-data` named volume is mounted at `/data` and stores:
 
 - encrypted Twitch session material and its local encryption key;
+- the optional encrypted Discord destination in `discord-webhook.enc`;
 - normalized runtime settings, game priorities, and campaign exclusions;
 - reward-type/name filters and account-scoped `claims-<user-id>.json` history/pending-claim files;
 - the bounded local activity log.

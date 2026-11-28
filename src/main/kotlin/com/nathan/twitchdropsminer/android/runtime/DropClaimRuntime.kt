@@ -252,7 +252,10 @@ internal class DropClaimHandler(
                 if (result.outcome in setOf(RuntimeClaimOutcome.TerminalRejection, RuntimeClaimOutcome.MissingIdentifier)) {
                     ensureCurrent(); history?.rejected(session.userId, campaign.id, drop.id)
                 }
-                if (result.isTerminalSuccess) { ensureCurrent(); history?.confirm(session.userId, campaign, drop) }
+                if (result.isTerminalSuccess) {
+                    ensureCurrent()
+                    history?.confirm(session.userId, campaign, drop, newlyClaimed = result.shouldCountAsNewClaim)
+                }
             }
         } catch (error: TwitchApiException) {
             ensureCurrent()

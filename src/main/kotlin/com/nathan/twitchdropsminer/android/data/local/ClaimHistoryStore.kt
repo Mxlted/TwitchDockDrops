@@ -10,7 +10,12 @@ import java.time.Instant
 import kotlinx.serialization.json.*
 
 /** Account-scoped write-ahead intent. Unknown outcomes require fresh inventory evidence. */
-class ClaimHistoryStore(private val directory: Path, private val cooldown: Duration = Duration.ofMinutes(5), private val now: () -> Instant = Instant::now) {
+class ClaimHistoryStore(
+    private val directory: Path,
+    private val cooldown: Duration = Duration.ofMinutes(5),
+    private val onClaimed: (Campaign, CampaignDrop) -> Unit = { _, _ -> },
+    private val now: () -> Instant = Instant::now,
+) {
     private fun file(account: String): Path {
         require(account.matches(Regex("[0-9]{1,30}"))) { "Invalid history account." }
         return directory.resolve("claims-$account.json")
@@ -57,6 +62,11 @@ class ClaimHistoryStore(private val directory: Path, private val cooldown: Durat
     private fun JsonObject.matches(c: String, d: String) =
         this["campaignId"]?.jsonPrimitive?.content == c && this["dropId"]?.jsonPrimitive?.content == d
 
+    private fun notifyConfirmed(campaign: Campaign, drop: CampaignDrop) {
+        try { onClaimed(campaign, drop) }
+        catch (_: RuntimeException) { /* A notification cannot change a committed Twitch claim. */ }
+    }
+
     @Synchronized fun view(account: String): String = buildJsonObject {
         put("records", JsonArray(load(account).asReversed()))
     }.toString()
@@ -74,26 +84,32 @@ class ClaimHistoryStore(private val directory: Path, private val cooldown: Durat
         save(account, load(account).filterNot { it.matches(campaign, drop) && it["state"]!!.jsonPrimitive.content == "pending" })
     }
 
-    @Synchronized fun confirm(account: String, campaign: Campaign, drop: CampaignDrop) {
+    @Synchronized fun confirm(account: String, campaign: Campaign, drop: CampaignDrop, newlyClaimed: Boolean = true) {
         val records = load(account)
         if (records.any { it.matches(campaign.id, drop.id) && it["state"]!!.jsonPrimitive.content == "confirmed" }) return
         save(account, records.filterNot { it.matches(campaign.id, drop.id) } + record(campaign, drop, "confirmed"))
+        if (newlyClaimed) notifyConfirmed(campaign, drop)
     }
 
     @Synchronized fun reconcile(account: String, campaigns: List<Campaign>) {
         var records = load(account)
         val before = records
+        val recovered = mutableListOf<Pair<Campaign, CampaignDrop>>()
         for (campaign in campaigns) for (drop in campaign.drops) {
             val previous = records.firstOrNull { it.matches(campaign.id, drop.id) }
             if (previous?.get("state")?.jsonPrimitive?.content == "confirmed") continue
             if (drop.isClaimed) {
                 records = records.filterNot { it.matches(campaign.id, drop.id) } + record(campaign, drop, "confirmed")
+                if (previous != null) recovered += campaign to drop
             } else if (previous != null && drop.claimEvidenceKnown && drop.canClaim && !drop.claimId.isNullOrBlank() &&
                 !now().isBefore(Instant.parse(previous.getValue("recordedAt").jsonPrimitive.content).plus(cooldown))) {
                 // Explicit unclaimed, still-claimable inventory after cooldown permits a new attempt.
                 records = records.filterNot { it.matches(campaign.id, drop.id) }
             }
         }
-        if (records != before) save(account, records)
+        if (records != before) {
+            save(account, records)
+            for ((campaign, drop) in recovered) notifyConfirmed(campaign, drop)
+        }
     }
 }
