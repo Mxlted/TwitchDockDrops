@@ -17,6 +17,8 @@ import com.nathan.twitchdropsminer.android.runtime.CampaignPrioritySelector
 import com.nathan.twitchdropsminer.android.data.model.withRewardEligibility
 import com.nathan.twitchdropsminer.android.data.model.expiredAt
 import com.nathan.twitchdropsminer.android.data.model.upcomingAt
+import com.nathan.twitchdropsminer.android.data.model.hasClaimedDropProgress
+import com.nathan.twitchdropsminer.android.data.model.hasViewingProgress
 import com.nathan.twitchdropsminer.android.data.model.timing
 import java.time.Duration
 import java.time.Instant
@@ -182,6 +184,7 @@ private fun LoginSession.toJson(): JsonObject = buildJsonObject {
     putNullable("oauthUrl", oauthUrl?.takeIf(::isExpectedTwitchActivationUrl))
     putNullable("oauthCode", oauthCode)
     putInstant("expiresAt", expiresAt)
+    putInstant("verificationExpiresAt", verificationExpiresAt)
     put("authenticated", isAuthenticated)
     put("actionRequired", isActionRequired)
 }
@@ -222,8 +225,8 @@ private fun Campaign.toJson(settings: AppSettings, now: Instant, nextDropId: Str
             put("pendingPrerequisite", timing.pendingPrerequisite)
             put("reason", settings.gamePriorityIndex(gameName)?.let { "Priority ${it + 1}" } ?: when {
                 !linked && linkStatusKnown -> "Unlinked trial"
-                claimedDrops > 0 -> "Previous claims"
-                drops.any { it.progressKnown && it.watchedMinutes > 0 } -> "In progress"
+                filtered.hasClaimedDropProgress -> "Previous claims"
+                filtered.hasViewingProgress(now) -> "In progress"
                 else -> "Auto Mode"
             })
         }

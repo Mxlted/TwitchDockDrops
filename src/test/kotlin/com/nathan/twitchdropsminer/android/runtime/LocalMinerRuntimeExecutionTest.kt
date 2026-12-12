@@ -63,7 +63,7 @@ class LocalMinerRuntimeExecutionTest {
         val progress = AtomicInteger()
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override val watchPollIntervalSeconds: Long = 10
-            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
+            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", session.capabilities.oauthClientId)
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(watchCampaign("race", "Status Game")))
             override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun pollWatchStream(session: StoredTwitchSession, channel: Channel, isCurrent: () -> Boolean): Boolean {
@@ -104,7 +104,7 @@ class LocalMinerRuntimeExecutionTest {
         val resets = AtomicInteger()
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override val watchPollIntervalSeconds: Long = 10
-            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
+            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", session.capabilities.oauthClientId)
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(watchCampaign("cadence", "Status Game")))
             override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun pollWatchStream(session: StoredTwitchSession, channel: Channel, isCurrent: () -> Boolean): Boolean {
@@ -181,7 +181,7 @@ class LocalMinerRuntimeExecutionTest {
         val known = watchCampaign("known", "Status Game")
         val calls = AtomicInteger()
         val api = object : TwitchApi by AuthenticationTwitchApi() {
-            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
+            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", session.capabilities.oauthClientId)
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(known))
             override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
             override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
@@ -214,7 +214,7 @@ class LocalMinerRuntimeExecutionTest {
         val started = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
         val known = watchCampaign("known", "Status Game")
         val api = object : TwitchApi by AuthenticationTwitchApi() {
-            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
+            override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", session.capabilities.oauthClientId)
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(known))
             override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) =
                 listOf(testChannel(7, "first", "one", 20), testChannel(8, "second", "two", 10))
@@ -243,7 +243,7 @@ class LocalMinerRuntimeExecutionTest {
             val calls = AtomicInteger()
             val claims = AtomicInteger()
             val api = object : TwitchApi by AuthenticationTwitchApi() {
-                override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
+                override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", session.capabilities.oauthClientId)
                 override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(known))
                 override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
                 override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
@@ -273,7 +273,7 @@ class LocalMinerRuntimeExecutionTest {
             val finished = CompletableDeferred<Unit>()
             val campaign = watchCampaign("known", "Status Game")
             val api = object : TwitchApi by AuthenticationTwitchApi() {
-                override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", "client")
+                override suspend fun validateSession(session: StoredTwitchSession) = ValidatedToken("12345", session.capabilities.oauthClientId)
                 override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(listOf(campaign))
                 override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>) = listOf(testChannel(7, "stream", "broadcast", 20))
                 override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel) = true
@@ -290,7 +290,7 @@ class LocalMinerRuntimeExecutionTest {
                 when (action) {
                     "stop" -> { runtime.stopMining(); withTimeout(3000) { runtime.snapshot.first { !it.miningActive } } }
                     "reset" -> runtime.resetSessionAndJoin()
-                    else -> { runtime.startAuthentication(); withTimeout(3000) { runtime.snapshot.first { !it.miningActive } } }
+                    else -> { runtime.startManagedBrowserAuthentication(); withTimeout(3000) { runtime.snapshot.first { !it.miningActive } } }
                 }
                 release.complete(Unit); withTimeout(3000) { finished.await() }; delay(100)
                 assertFalse(runtime.snapshot.value.campaigns.any { c -> c.drops.any { it.hasCompletedProgress } })
@@ -364,7 +364,7 @@ class LocalMinerRuntimeExecutionTest {
                 rotations.incrementAndGet()
                 return session.copy(accessToken = "new-access", refreshToken = "new-refresh", tokenExpiresAt = null)
             }
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) { validateSession(session) }
+            override suspend fun validateDropsAccess(session: StoredTwitchSession) = validateSession(session)
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
                 validateSession(session)
                 return CampaignInventory(emptyList())
@@ -436,6 +436,7 @@ class LocalMinerRuntimeExecutionTest {
             assertNull(verifying.oauthUrl)
             assertNull(verifying.deviceCode)
             assertNull(verifying.expiresAt)
+            assertEquals(start.plusSeconds(123), verifying.verificationExpiresAt)
             assertEquals(original, store.twitchSession())
             withTimeout(20_000) { runtime.snapshot.first { it.account.isAuthenticated } }
             assertEquals("issued", store.twitchSession()?.accessToken)
@@ -481,9 +482,10 @@ class LocalMinerRuntimeExecutionTest {
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override suspend fun refreshTvSession(session: StoredTwitchSession) = session.copy(
                 accessToken = "new-access", refreshToken = "new-refresh", tokenExpiresAt = Instant.now().plusSeconds(3600))
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) {
+            override suspend fun validateDropsAccess(session: StoredTwitchSession): ValidatedToken {
                 validating.complete(Unit)
                 withContext(NonCancellable) { release.await() }
+                return validateSession(session)
             }
         }
         val runtime = runtime(store, api)
@@ -512,9 +514,10 @@ class LocalMinerRuntimeExecutionTest {
                 check(rotations.incrementAndGet() == 1) { "Refresh already spent" }
                 return old.copy(accessToken = "rotated", refreshToken = "next-refresh", tokenExpiresAt = null)
             }
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) {
+            override suspend fun validateDropsAccess(session: StoredTwitchSession): ValidatedToken {
                 validating.complete(Unit)
                 release.await()
+                return validateSession(session)
             }
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
                 if (session.accessToken == old.accessToken) {
@@ -579,7 +582,10 @@ class LocalMinerRuntimeExecutionTest {
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override suspend fun refreshTvSession(session: StoredTwitchSession) = session.copy(
                 accessToken = "new-access", refreshToken = "new-refresh", tokenExpiresAt = Instant.now().plusSeconds(3600))
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) { assertEquals(old.userId, session.userId) }
+            override suspend fun validateDropsAccess(session: StoredTwitchSession): ValidatedToken {
+                assertEquals(old.userId, session.userId)
+                return validateSession(session)
+            }
         }
         val runtime = runtime(store, api)
         try {
@@ -882,7 +888,7 @@ class LocalMinerRuntimeExecutionTest {
                 lookupStarted.complete(Unit)
                 releaseLookup.await()
                 lookupReturned.complete(Unit)
-                ValidatedToken(session.userId, "client", username = "previous_account")
+                ValidatedToken(session.userId, session.capabilities.oauthClientId, username = "previous_account")
             }
         }
         val runtime = runtime(store, api)
@@ -910,7 +916,7 @@ class LocalMinerRuntimeExecutionTest {
                 if (calls.incrementAndGet() == 1) throw com.nathan.twitchdropsminer.android.data.twitch.TvRefreshDeferredException()
                 return old.copy(accessToken = "renewed", refreshToken = "new-refresh", tokenExpiresAt = Instant.now().plusSeconds(3600))
             }
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) = Unit
+            override suspend fun validateDropsAccess(session: StoredTwitchSession) = validateSession(session)
             override suspend fun fetchCampaigns(session: StoredTwitchSession) = emptyList<Campaign>()
         }
         val runtime = runtime(store, api)
@@ -926,14 +932,17 @@ class LocalMinerRuntimeExecutionTest {
     @Test fun `approval view follows only the active device grant and cannot finish a login`() = runBlocking {
         val store = sessionStore()
         val approved = CompletableDeferred<Unit>()
+        val verified = CompletableDeferred<Unit>()
+        val expiry = Instant.now().plusSeconds(80)
+        val browserEnd = System.currentTimeMillis() + 420_000
         val api = object : TwitchApi by AuthenticationTwitchApi() {
             override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult {
                 approved.await()
                 return DeviceTokenPollResult.Authorized(TokenResponse("fixture-access", "fixture-refresh", Instant.now().plusSeconds(3600)))
             }
             override suspend fun validateAccessToken(accessToken: String) =
-                ValidatedToken("42", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId)
-            override suspend fun validateTvAccountInventory(session: StoredTwitchSession) = Unit
+                ValidatedToken("42", com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId, expiresAt = expiry)
+            override suspend fun validateTvAccountInventory(session: StoredTwitchSession) = verified.await()
             override suspend fun fetchCampaigns(session: StoredTwitchSession) = emptyList<Campaign>()
         }
         val runtime = runtime(store, api, tvAuthenticationApi = api)
@@ -948,7 +957,7 @@ class LocalMinerRuntimeExecutionTest {
                         id = body.getValue("id").toString().trim('"')
                         "{}"
                     }
-                    "/status" -> """{"id":"$id","state":"interactive","unexpected":"private-worker-field"}"""
+                    "/status" -> """{"id":"$id","state":"interactive","deadline":$browserEnd,"unexpected":"private-worker-field"}"""
                     "/cancel" -> "{}"
                     else -> error("Unexpected activation route")
                 }
@@ -965,17 +974,25 @@ class LocalMinerRuntimeExecutionTest {
                 withTimeout(3000) { while (bridge.view()["state"].toString() != "\"interactive\"") delay(10) }
                 val view = bridge.view()
                 assertEquals("\"CODE-1\"", view["userCode"].toString())
+                assertTrue(view.getValue("remainingSeconds").toString().toInt() in 410..420)
+                assertEquals(runtime.snapshot.value.account.expiresAt.toString(), view.getValue("codeExpiresAt").toString().trim('"'))
+                assertNull(view["verificationExpiresAt"])
                 assertFalse(view.toString().contains("private-worker-field"))
                 assertFalse(view.toString().contains("device-code"))
                 kotlin.test.assertFailsWith<IllegalArgumentException> { bridge.cancelView("old-view") }
                 kotlin.test.assertFailsWith<IllegalArgumentException> { bridge.command("finish",
                     kotlinx.serialization.json.JsonObject(mapOf("id" to kotlinx.serialization.json.JsonPrimitive(id)))) }
                 approved.complete(Unit)
+                withTimeout(5000) { while (bridge.view()["verificationExpiresAt"]?.toString()?.trim('"') != expiry.toString()) delay(10) }
+                assertNull(bridge.view()["userCode"])
+                assertNull(bridge.view()["codeExpiresAt"])
+                assertNull(bridge.view()["remainingSeconds"])
+                verified.complete(Unit)
                 withTimeout(5000) { while (bridge.view()["state"].toString() != "\"ready\"") delay(10) }
                 assertNull(bridge.view()["userCode"])
                 assertEquals("42", store.twitchSession()?.userId)
             }
-        } finally { approved.complete(Unit); runtime.stopMiningAndJoin(shutdown = true); worker.close() }
+        } finally { verified.complete(Unit); approved.complete(Unit); runtime.stopMiningAndJoin(shutdown = true); worker.close() }
     }
 
     @Test fun `dashboard capture failure reports safe guidance and preserves saved credentials`(): Unit = runBlocking {
@@ -1977,7 +1994,7 @@ private class CandidateFailureTwitchApi(
     val watchAttempted = CompletableDeferred<Unit>()
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken =
-        ValidatedToken("12345", "client")
+        ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = campaigns
 
@@ -2039,7 +2056,7 @@ private class PartialInventoryTwitchApi(
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = unused()
     override suspend fun requestDeviceCode(deviceId: String): DeviceAuthorization = unused()
     override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = unused()
-    override suspend fun validateAccessToken(accessToken: String): ValidatedToken = unused()
+    override suspend fun validateAccessToken(accessToken: String) = ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
     override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = unused()
     override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
     override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel): Boolean = unused()
@@ -2056,7 +2073,7 @@ private class UnknownDropTwitchApi(
     val inventoryCalls = AtomicInteger()
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken =
-        ValidatedToken("12345", "client")
+        ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> {
         inventoryCalls.incrementAndGet()
@@ -2112,7 +2129,7 @@ private class ExecutionTwitchApi(
         if (invalidValidation) {
             throw TwitchApiException(TwitchApiErrorType.InvalidToken, "Expired test token")
         }
-        return ValidatedToken("12345", "client")
+        return ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
     }
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> {
@@ -2160,7 +2177,7 @@ private class RevalidationTwitchApi(
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken {
         validationCalls.incrementAndGet()
-        return ValidatedToken("12345", "client")
+        return ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
     }
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> {
@@ -2191,7 +2208,7 @@ private class ChannelStatusTwitchApi(
     val watchedBroadcastIds = CopyOnWriteArrayList<String?>()
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken =
-        ValidatedToken("12345", "client")
+        ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = listOf(campaign)
 
@@ -2293,7 +2310,7 @@ private class PromotionTwitchApi : TwitchApi {
     private val secondCampaign = campaign("second", "Game Two")
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken =
-        ValidatedToken("12345", "client")
+        ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> =
         listOf(firstCampaign, secondCampaign)
@@ -2364,7 +2381,7 @@ private class ClaimRetryRuntimeTwitchApi(
     val releaseFirstClaim = CompletableDeferred<Unit>()
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken =
-        ValidatedToken("12345", "client")
+        ValidatedToken("12345", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId)
 
     override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = listOf(
         Campaign(

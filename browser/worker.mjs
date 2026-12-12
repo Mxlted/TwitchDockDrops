@@ -7,9 +7,10 @@ import {join, resolve, dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {Cdp, BrowserCapture, browserPort, startBrowser, stopBrowser, initialPageTarget} from '../src/main/resources/web/login-helper.mjs';
-import {issueSeed, readSdkCookie, validateSeed, SdkCookieUnavailable, seedFailureCode, RenewalOAuthInvalid} from './renewal.mjs';
+import {issueSeed, readSdkCookie, validateSeed, SdkCookieUnavailable, seedFailureCode, RenewalOAuthInvalid, RenewalThrottled, RenewalIdentityMismatch} from './renewal.mjs';
 import {openApprovalBrowser, approvalInput} from './activation.mjs';
 
+const APPROVAL_WINDOW_MS = 8 * 60 * 1000;
 const LEASE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function validateLeaseContext(context) {
   if (!LEASE.test(context?.browser_lease) || context.sdk_cookie !== undefined) throw Error('Invalid browser lease');
@@ -47,7 +48,8 @@ export class BrowserWorker {
   }
   status() {
     const s = this.session;
-    return s ? {id:s.id, state:s.state, sequence:s.sequence, error:s.error || '', deadline:s.deadline, ...(s.context ? {context:s.context} : {})} : {state:'idle',sequence:0};
+    return s ? {id:s.id, state:s.state, sequence:s.sequence, error:s.error || '', deadline:s.deadline,
+      ...(s.error === 'rate_limited' ? {retryAfterSeconds:s.retryAfterSeconds} : {}), ...(s.context ? {context:s.context} : {})} : {state:'idle',sequence:0};
   }
   async renew(id, context, userId, upgrade = false) {
     if (typeof userId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(userId)) throw Error('Invalid renewal identity');
@@ -77,7 +79,7 @@ export class BrowserWorker {
               result.headers['client-integrity'] !== context.headers['client-integrity']) return result;
         } catch (error) {
           s.stop.signal.throwIfAborted();
-          if (error instanceof RenewalOAuthInvalid) throw error;
+          if (error instanceof RenewalOAuthInvalid || error instanceof RenewalThrottled || error instanceof RenewalIdentityMismatch) throw error;
         }
       }
       const captured = await retained.capture.wait(s.stop.signal,context.headers['client-integrity']);
@@ -90,7 +92,12 @@ export class BrowserWorker {
       s.context = result; s.sequence = 1;
     }).catch(error => {
       if (!s.stop.signal.aborted && this.session === s) {
-        s.error ||= error instanceof RenewalOAuthInvalid ? 'oauth_invalid' : 'renewal_failed'; s.state = 'failed';
+        if (error instanceof RenewalThrottled) {
+          s.error = 'rate_limited';
+          s.retryAfterSeconds = error.retryAfterSeconds;
+        } else if (error instanceof RenewalIdentityMismatch) s.error = 'identity_mismatch';
+        else s.error ||= error instanceof RenewalOAuthInvalid ? 'oauth_invalid' : 'renewal_failed';
+        s.state = 'failed';
       }
     });
   }
@@ -116,14 +123,14 @@ export class BrowserWorker {
     await this.release(this.session?.id);
     const s = {id, approval:true, state:'starting', stop:new AbortController(), sequence:0};
     this.session = s;
-    s.deadline = Date.now()+480000;
-    const signal = AbortSignal.any([s.stop.signal,AbortSignal.timeout(480000)]);
+    s.deadline = Date.now() + APPROVAL_WINDOW_MS;
+    const signal = AbortSignal.any([s.stop.signal,AbortSignal.timeout(APPROVAL_WINDOW_MS)]);
     s.task = (async () => {
       try {
         s.view = await this.openApproval({chromium:this.executable,chromiumArgs:this.browserArgs},signal);
         signal.throwIfAborted();
         s.state = 'interactive';
-        await sleep(480000,undefined,{signal});
+        await sleep(APPROVAL_WINDOW_MS,undefined,{signal});
       } catch {
         if (!s.stop.signal.aborted) {
           s.error = s.state === 'interactive' ? 'login_timeout' : 'browser_failed';

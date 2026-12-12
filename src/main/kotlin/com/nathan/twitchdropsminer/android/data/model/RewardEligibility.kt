@@ -18,16 +18,18 @@ fun Campaign.withRewardEligibility(settings: AppSettings, now: Instant = Instant
     fun excluded(drop: CampaignDrop) = settings.excludedRewardNames.any { pattern ->
         (listOf(drop.name) + drop.rewards.map { it.name }).any { it.contains(pattern, ignoreCase = true) }
     }
+    fun matchesType(drop: CampaignDrop) = settings.allowedRewardTypes.isEmpty() ||
+        drop.rewards.ifEmpty { listOf(DropReward("", "UNKNOWN")) }.any { it.filterType() in settings.allowedRewardTypes }
     fun reason(id: String, depth: Int = 0): String? {
         val drop = byId[id] ?: return "Missing prerequisite: $id"
         if (stale || drop.stale) return "Waiting for fresh inventory".also { reasons[id] = it }
+        if (id in duplicateIds) return "Duplicate reward identifier".also { reasons[id] = it }
         if (drop.isClaimed) { earliestFinish[id] = now; return null }
         if (reasons.containsKey(id)) return reasons[id]
         if (depth >= 256 || !paths.add(id)) return "Cyclic or excessively deep prerequisite chain"
         val start = listOfNotNull(startsAt, drop.startsAt).maxOrNull()
         val end = listOfNotNull(endsAt, drop.endsAt).minOrNull()
         var result = when {
-            id in duplicateIds -> "Duplicate reward identifier"
             excluded(drop) -> "Excluded by reward name"
             start != null && end != null && !start.isBefore(end) -> "Reward has no earning window"
             !drop.hasCompletedProgress && !drop.canClaim && (expired || end?.let { !now.isBefore(it) } == true) -> "Reward window ended"
@@ -63,16 +65,17 @@ fun Campaign.withRewardEligibility(settings: AppSettings, now: Instant = Instant
         byId[id]?.preconditionDropIds?.forEach(::include)
     }
     drops.filter { drop ->
-        !drop.isClaimed && reasons[drop.id] == null && (settings.allowedRewardTypes.isEmpty() ||
-            drop.rewards.ifEmpty { listOf(DropReward("", "UNKNOWN")) }.any { it.filterType() in settings.allowedRewardTypes })
+        !drop.isClaimed && reasons[drop.id] == null && matchesType(drop)
     }.forEach { include(it.id) }
     return copy(drops = drops.map { drop ->
+        if (drop.id in duplicateIds) return@map drop.asStale().copy(isClaimed = false, blockedReason = reasons[drop.id])
         val blocked = if (stale || drop.stale) "Waiting for fresh inventory" else if (drop.isClaimed) null else reasons[drop.id] ?: when {
             drop.id !in included -> "Filtered by reward type"
             drop.preconditionDropIds.any { byId[it]?.isClaimed != true } -> "Waiting for prerequisite claims"
             else -> null
         }
         drop.copy(blockedReason = blocked,
-            eligibleByFilter = drop.isClaimed || (drop.id in included && reasons[drop.id] == null))
+            eligibleByFilter = !stale && !drop.stale && (if (drop.isClaimed) !excluded(drop) && matchesType(drop)
+                else drop.id in included && reasons[drop.id] == null))
     })
 }

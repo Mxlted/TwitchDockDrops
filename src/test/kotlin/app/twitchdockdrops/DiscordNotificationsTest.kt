@@ -46,7 +46,8 @@ class DiscordNotificationsTest {
         assertTrue(sent.isEmpty())
         step(1800, normal)
         step(1801, normal)
-        step(1810, normal.copy(phase = RuntimePhase.Watching, currentChannel = Channel(123L, "Fixture")))
+        step(1810, normal.copy(phase = RuntimePhase.Watching, currentChannel = Channel(123L, "Fixture"),
+            miningActive = true, progressStatus = "confirmed"))
         val expired = normal.copy(account = LoginSession(LoginState.Expired, "Needs login"))
         step(1900, expired)
         step(1910, expired)

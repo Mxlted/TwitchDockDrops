@@ -63,6 +63,16 @@ document.addEventListener("click", handleClick);
 document.addEventListener("input", handleInput);
 document.addEventListener("change", handleChange);
 document.addEventListener("submit", handleSubmit);
+document.addEventListener("pointerdown", event => {
+  if (event.target.dataset?.settingRange) ui.rangePointer = event.pointerId;
+});
+function endRangeInteraction(event) {
+  if (ui.rangePointer == null || (event.type !== "blur" && event.pointerId !== ui.rangePointer)) return;
+  ui.rangePointer = null;
+  // Let the native change event save the final value before any deferred replacement.
+  if (ui.view === "settings") window.setTimeout(render, 0);
+}
+for (const event of ["pointerup", "pointercancel", "blur"]) window.addEventListener(event, endRangeInteraction);
 window.addEventListener("hashchange", () => {
   const view = viewFromHash();
   if (view === ui.view) return;
@@ -125,12 +135,16 @@ function invalidateStateRequest() {
   request?.abort();
 }
 
-function applyState(data) {
+function applyState(data, reconnected = !ui.connected) {
   if (!data?.snapshot) throw new Error("Invalid dashboard response.");
   const previous = ui.data?.snapshot?.account;
   const account = data.snapshot.account;
   if (previous?.userId !== account?.userId || previous?.authenticated !== account?.authenticated) {
+    clearHistoryRetry();
     ui.historyRequest?.abort();
+    ui.historyRequested = ui.historyLoaded = null;
+    ui.historyRevision = ui.historyIssue = undefined;
+    ui.rangePointer = null;
     ui.historyRequest = null;
     ui.historyAccount = null;
     ui.historyRecords = [];
@@ -139,6 +153,9 @@ function applyState(data) {
     ui.channelPickerOpen = false;
     ui.expandedCampaigns.clear();
     ui.expandedRewards.clear();
+  } else if (reconnected && ui.historyError && !ui.historyRequest) {
+    clearHistoryRetry();
+    ui.historyRequested = null;
   }
   ui.data = data;
   ui.connected = true;
@@ -182,25 +199,32 @@ function connectEvents() {
       const next = JSON.parse(event.data);
       invalidateStateRequest();
       stopPolling();
-      applyState(next);
+      applyState(next, !ui.connected || ui.eventsInterrupted);
+      ui.eventsInterrupted = false;
     } catch {
       startPolling();
       toast("A state update could not be read.", true);
     }
   });
   source.onerror = () => {
-    if (source === ui.eventSource) startPolling();
+    if (source === ui.eventSource) {
+      ui.eventsInterrupted = true;
+      startPolling();
+    }
   };
 }
 
 function render() {
   if (!ui.data) return;
   const snapshot = ui.data.snapshot;
-  if (ui.view === "history" && snapshot.account.authenticated &&
-      (ui.historyAccount !== snapshot.account.userId || ui.historyRevision !== snapshot.claimRevision ||
-       ui.historyIssue !== snapshot.claimIssue)) {
-    loadClaimHistory();
-    return;
+  if (ui.view !== "history") clearHistoryRetry();
+  if (ui.view === "history" && snapshot.account.authenticated) {
+    const key = historyKey(snapshot);
+    const retryOnReturn = ui.renderedView !== "history" && ui.historyError && !ui.historyRequest;
+    if (key !== ui.historyRequested || (key !== ui.historyLoaded && retryOnReturn)) {
+      loadClaimHistory();
+      return;
+    }
   }
   pageTitle.textContent = titleByView[ui.view];
   campaignCount.textContent = String(ui.data.snapshot.campaigns.length);
@@ -225,7 +249,22 @@ function render() {
   if (!viewChanged && ui.renderedMarkup === markup) return;
 
   const focused = app.contains(document.activeElement) ? document.activeElement : null;
-  const focusKey = focused?.id ? `#${CSS.escape(focused.id)}` : focused?.dataset.action
+  const health = ui.view === "settings" ? renderSessionHealth(snapshot, ui.data.settings) : "";
+  const oldHealth = health && !viewChanged && app.querySelector('[aria-labelledby="healthHeading"]');
+  if (oldHealth && !oldHealth.contains(focused) && ui.renderedHealth &&
+      ui.renderedMarkup.replace(ui.renderedHealth, () => health) === markup) {
+    // Keep the timing inputs (including native pointer capture) and selection in the DOM.
+    const scroll = document.scrollingElement?.scrollTop;
+    oldHealth.outerHTML = health;
+    ui.renderedHealth = health;
+    ui.renderedMarkup = markup;
+    if (scroll != null) document.scrollingElement.scrollTop = scroll;
+    return;
+  }
+  if (!viewChanged && ui.view === "settings" && ui.rangePointer != null) return;
+  ui.renderedHealth = health;
+  const focusKey = focused?.dataset.settingRange ? `[data-setting-range="${CSS.escape(focused.dataset.settingRange)}"]` :
+    focused?.id ? `#${CSS.escape(focused.id)}` : focused?.dataset.action
     ? ["action", "game", "offset", "id", "filter", "key"].filter((key) => focused.dataset[key] !== undefined)
       .map((key) => `[data-${key}="${CSS.escape(focused.dataset[key])}"]`).join("") : null;
   const selection = focused && typeof focused.selectionStart === "number"
@@ -520,7 +559,7 @@ function renderLoginPreparingHero(account = {}) {
     <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></section>`;
   if (account.method === "android_tv" && account.state === "verifying") return `<section class="hero"><div class="hero-copy">
     <p class="hero-kicker">Experimental Android TV</p><h2>Twitch approved <em>your code.</em></h2>
-    <p role="status">${esc(account.statusText)}.</p><p>Your session will be saved once Twitch confirms your account and Drops inventory. You can close the activation tab.</p>
+    <p role="status">${esc(account.statusText)}.${account.verificationExpiresAt ? ` Verification ends by ${esc(formatTime(account.verificationExpiresAt))}.` : ""}</p><p>Your session will be saved once Twitch confirms your account and Drops inventory. You can close the activation tab.</p>
     <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></section>`;
   if (account.method === "android_tv") return `<section class="hero" aria-busy="true"><div class="hero-copy">
     <p class="hero-kicker">Experimental Android TV</p><h2>Connecting <em>Twitch.</em></h2>
@@ -957,15 +996,28 @@ function renderDropList(campaign, id) {
 
 /* Activity ---------------------------------------------------------------- */
 
-async function loadClaimHistory() {
-  const account = ui.data?.snapshot.account;
+function historyKey(snapshot) {
+  return JSON.stringify([snapshot.account.userId, snapshot.claimRevision, snapshot.claimIssue]);
+}
+
+function clearHistoryRetry() {
+  if (ui.historyRetry != null) window.clearTimeout(ui.historyRetry);
+  ui.historyRetry = null;
+}
+
+async function loadClaimHistory(attempt = 0) {
+  const snapshot = ui.data?.snapshot;
+  const account = snapshot?.account;
   if (!account?.authenticated) return;
+  const key = historyKey(snapshot);
+  if (ui.historyRequest && ui.historyRequested === key) return;
+  clearHistoryRetry();
   ui.historyRequest?.abort();
   const request = ui.historyRequest = new AbortController();
   if (ui.historyAccount !== account.userId) ui.historyRecords = [];
   ui.historyAccount = account.userId;
-  ui.historyRevision = ui.data.snapshot.claimRevision;
-  ui.historyIssue = ui.data.snapshot.claimIssue;
+  ui.historyRequested = key;
+  const {claimRevision, claimIssue} = snapshot;
   ui.historyLoading = true;
   ui.historyError = null;
   render();
@@ -974,11 +1026,22 @@ async function loadClaimHistory() {
     const response = ui.preview ? null : await fetch("/api/claims", {cache:"no-store", signal:request.signal});
     const body = response ? await response.json() : {records: []};
     if (response && !response.ok) throw new Error(body.error || "History could not be loaded.");
-    if (ui.historyRequest !== request || ui.data.snapshot.account.userId !== account.userId) return;
+    if (ui.historyRequest !== request || historyKey(ui.data.snapshot) !== key) return;
+    if (request.signal.aborted) throw new Error("History request timed out.");
     if (!Array.isArray(body.records) || (body.userId && body.userId !== account.userId)) throw new Error("Account changed. Refresh history.");
     ui.historyRecords = body.records;
+    ui.historyLoaded = key;
+    ui.historyRevision = claimRevision;
+    ui.historyIssue = claimIssue;
   } catch (error) {
-    if (ui.historyRequest === request) ui.historyError = request.signal.aborted ? "History request timed out." : error.message;
+    if (ui.historyRequest !== request || historyKey(ui.data.snapshot) !== key) return;
+    ui.historyError = request.signal.aborted ? "History request timed out." : error.message;
+    const delay = [2000, 10000, 30000][attempt];
+    if (delay && ui.view === "history") ui.historyRetry = window.setTimeout(() => {
+      ui.historyRetry = null;
+      if (ui.view === "history" && ui.connected && ui.historyError && historyKey(ui.data.snapshot) === key)
+        loadClaimHistory(attempt + 1);
+    }, delay);
   } finally {
     window.clearTimeout(timeout);
     if (ui.historyRequest === request) {
@@ -1066,7 +1129,7 @@ function renderSessionHealth({account, sessionHealth: health, miningRequested, l
     <div class="health-grid">
       <div class="fact-list">
         ${renderFactRow("Sign-in", method)}
-        ${loginAttempt ? renderFactRow(account.oauthCode ? "Code expires" : "Step deadline", date(account.expiresAt)) : `
+        ${loginAttempt ? renderFactRow(account.verificationExpiresAt ? "Verification ends" : account.oauthCode ? "Code expires" : "Step deadline", date(account.verificationExpiresAt || account.expiresAt)) : `
           ${renderFactRow("Last OAuth check", date(health.validatedAt))}
           ${renderFactRow("Next check", date(health.nextValidationAt))}
           ${renderFactRow("OAuth expires", date(health.oauthExpiresAt))}`}

@@ -252,7 +252,7 @@ private class RecordingTwitchApi(
 
     override suspend fun validateAccessToken(accessToken: String): ValidatedToken {
         validationRequest.complete(accessToken)
-        return ValidatedToken("123", "client", username = "cozy_collector")
+        return ValidatedToken("123", com.nathan.twitchdropsminer.android.data.twitch.TwitchClientId, username = "cozy_collector")
     }
 
     override suspend fun fetchEligibleChannels(

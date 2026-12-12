@@ -2,6 +2,7 @@ package com.nathan.twitchdropsminer.android.data.twitch
 
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.TvCampaignSource
+import com.nathan.twitchdropsminer.android.data.model.quarantineDrops
 import java.time.Instant
 import kotlinx.serialization.json.*
 
@@ -60,14 +61,19 @@ internal fun parseTvAccountInventory(response: JsonObject): TvAccountInventory {
     val data = inventory?.get("inventory") as? JsonObject
     val records = data?.get("dropCampaignsInProgress") as? JsonArray
     val awards = data?.get("gameEventDrops") as? JsonArray
-    if (response["errors"]?.let { it !is JsonArray || it.isNotEmpty() } == true || records == null || awards == null || records.size > 2000 || awards.size > 10000) {
+    if (response["errors"]?.let { it !is JsonArray } == true || records == null || awards == null || records.size > 2000 || awards.size > 10000) {
         throw TwitchApiException(TwitchApiErrorType.UnexpectedResponse, "Twitch inventory is unavailable or malformed; TV credentials preserved.")
     }
+    val evidence = InventoryEvidence()
+    evidence.inspectErrors(response, records, summaries = false)
+    if (evidence.unknownScope) throw TwitchApiException(
+        TwitchApiErrorType.UnexpectedResponse, "Twitch inventory has unscoped errors. TV credentials preserved.")
     var rejectedAwards = 0
     val failures = linkedMapOf<String, Int>()
     fun reject(reason: String) { failures[reason] = (failures[reason] ?: 0) + 1 }
     val awardMap = linkedMapOf<String, Instant>()
-    awards.forEach { element ->
+    if (!evidence.awardsUsable) reject("award history")
+    if (evidence.awardsUsable) awards.forEach { element ->
         val parsed = runCatching {
             val award = element.jsonObject
             val id = award.getValue("id").jsonPrimitive.also { require(it.isString && it.content.isNotBlank() && it.content.length <= 2048) }.content
@@ -85,6 +91,11 @@ internal fun parseTvAccountInventory(response: JsonObject): TvAccountInventory {
         val record = element as? JsonObject
         val id = (record?.get("id") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         if (id != null && !seen.add(id)) { rejected += id; campaigns.remove(id); reject("duplicate campaign IDs"); return@forEach }
+        if (id != null && evidence.rejected(id)) {
+            rejected += id
+            reject("campaign field errors")
+            return@forEach
+        }
         var stage = "campaign metadata"
         val campaign = runCatching {
             requireNotNull(record)
@@ -125,7 +136,11 @@ internal fun parseTvAccountInventory(response: JsonObject): TvAccountInventory {
             ) }
         }.getOrNull()
         if (campaign == null) { reject(stage); if (id != null) rejected += id }
-        else campaigns[campaign.id] = campaign
+        else {
+            val safe = campaign.quarantineDrops(evidence.drops)
+            if (safe.drops.any { it.stale }) reject("reward field errors")
+            campaigns[campaign.id] = safe
+        }
     }
     val owners = mutableMapOf<String, String>()
     val ambiguous = mutableSetOf<String>()
@@ -140,7 +155,8 @@ internal fun parseTvAccountInventory(response: JsonObject): TvAccountInventory {
         if (rejectedAwards > 0) add("Twitch award history is partial: $rejectedAwards invalid records ignored; no claims inferred from them.")
     }
     return TvAccountInventory(campaigns.values.toList(), awardMap, rejected, diagnostics,
-        usableForLogin = records.isEmpty() || campaigns.isNotEmpty())
+        usableForLogin = (records.isEmpty() && evidence.awardsUsable) ||
+            campaigns.values.any { it.drops.isEmpty() || it.drops.any { reward -> !reward.stale } })
 }
 
 internal fun mergeTvSources(account: TvAccountInventory, catalog: PublicCatalogResult): CampaignInventory {
@@ -179,8 +195,7 @@ internal fun retainTvInventory(previous: List<Campaign>, loaded: CampaignInvento
                 drop.currentMinutes < drop.requiredMinutes) {
                 drop.copy(currentMinutes = prior.currentMinutes, progressKnown = false)
             } else if (drop.progressKnown || prior == null) drop else drop.copy(
-                currentMinutes = prior.currentMinutes, isClaimed = prior.isClaimed,
-                progressKnown = prior.isClaimed, claimEvidenceKnown = prior.isClaimed,
+                currentMinutes = prior.currentMinutes, progressKnown = false,
             )
         }).let { it.copy(claimedDrops = it.drops.count { drop -> drop.isClaimed }) }
     }
@@ -192,7 +207,7 @@ internal fun retainTvInventory(previous: List<Campaign>, loaded: CampaignInvento
         tvSource = TvCampaignSource.Retained,
         accountStateUsable = false, stale = true,
         drops = campaign.drops.map { it.copy(stale = true, canClaim = false, claimId = null,
-            progressKnown = it.isClaimed, claimEvidenceKnown = it.isClaimed,
+            progressKnown = false, claimEvidenceKnown = false,
             eligibleByFilter = it.eligibleByFilter && campaign.id !in loaded.rejectedAccountIds) },
     ) }
     return (merged + retained).take(4000)

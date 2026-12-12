@@ -17,17 +17,46 @@ internal data class CampaignTiming(
     }
 }
 
+internal val Campaign.hasClaimedDropProgress: Boolean
+    get() = !stale && accountStateUsable && drops.any { !it.stale && it.eligibleByFilter && it.isClaimed }
+
+internal fun Campaign.hasViewingProgress(now: Instant): Boolean =
+    !stale && accountStateUsable && drops.any {
+        it.isWatchableAt(now) && !it.isClaimed && it.progressKnown && it.watchedMinutes > 0 &&
+            !it.hasCompletedProgress && isDropUnlocked(it)
+    }
+
+/** Both the selector and the estimate prefer a known partial reward in earning order. */
+internal fun List<CampaignDrop>.nextWatch(preferred: String? = null) =
+    firstOrNull { it.id == preferred } ?: firstOrNull { it.progressKnown && it.watchedMinutes > 0 } ?: firstOrNull()
+
 internal fun Campaign.timing(now: Instant): CampaignTiming {
-    var finish = now
+    var finish = maxOf(now, startsAt ?: now)
     var minimum: Long? = null
     var deadline: Instant? = null
     var minutes = 0L
-    val remaining = drops.filter { it.eligibleByFilter && !it.isClaimed && !it.stale }
-    val waiting = remaining.any { it.blockedReason == "Waiting for prerequisite claims" }
-    for (drop in remaining.inEarningOrder()) {
-        if (!drop.progressKnown && !drop.canClaim) return CampaignTiming(null, null, null, waiting)
-        if (drop.canClaim || drop.hasCompletedProgress) continue
-        finish = maxOf(finish, drop.startsAt ?: now, startsAt ?: now).plusSeconds(drop.remainingMinutes * 60L)
+    val remaining = drops.inEarningOrder().filter { it.eligibleByFilter && !it.isClaimed && !it.stale }.toMutableList()
+    val done = drops.filter { it.isClaimed && !it.stale }.mapTo(mutableSetOf()) { it.id }
+    val waiting = remaining.any { drop -> drop.preconditionDropIds.any { it !in done } }
+    val unknown = CampaignTiming(null, null, null, waiting)
+    if (stale || !accountStateUsable || remaining.any { (!it.progressKnown && !it.canClaim) || awaitsAccountLink(it) }) return unknown
+
+    // Assume immediate successful claims for costing only. Actual selection still requires
+    // confirmed claims. Finish each shared prerequisite once before unlocking its children.
+    while (remaining.isNotEmpty()) {
+        val unlocked = remaining.filter { done.containsAll(it.preconditionDropIds) }
+        if (unlocked.isEmpty()) return unknown
+        val ready = unlocked.filter { it.startsAt == null || it.startsAt <= finish }
+        val claim = ready.firstOrNull { it.canClaim || it.hasCompletedProgress }
+        val drop = claim ?: ready.nextWatch()
+        if (drop == null) {
+            finish = unlocked.mapNotNull { it.startsAt }.minOrNull() ?: return unknown
+            continue
+        }
+        remaining.remove(drop)
+        done += drop.id
+        if (claim != null) continue
+        finish = finish.plusSeconds(drop.remainingMinutes * 60L)
         minutes += drop.remainingMinutes
         val end = listOfNotNull(endsAt, drop.endsAt).minOrNull() ?: continue
         val margin = Duration.between(finish, end).seconds

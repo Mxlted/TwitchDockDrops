@@ -210,7 +210,7 @@ class TwitchApiClientSecurityTest {
             server.enqueue(MockResponse().setResponseCode(403))
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"user_id":"1","client_id":"kd1unb4b3q4t58fwlpcbzcbnm76a8fp"}""",
+                    """{"user_id":"12345","client_id":"kd1unb4b3q4t58fwlpcbzcbnm76a8fp"}""",
                 ),
             )
 

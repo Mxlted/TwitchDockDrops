@@ -38,7 +38,9 @@ test('closing an approval window releases only its view and never exposes a web 
   })});
   const retained = {lease:'fixture-lease'};
   worker.retained = retained;
+  const start = Date.now();
   await worker.activate('approval');
+  assert.ok(worker.status().deadline >= start + 480000 && worker.status().deadline <= Date.now() + 480000);
   while (worker.status().state === 'starting') await sleep(1);
   assert.equal((await worker.frame()).id,'approval');
   assert.equal(worker.status().context,undefined);

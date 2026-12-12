@@ -10,7 +10,7 @@ import kotlin.test.*
 class ClaimHistoryStoreTest {
     @TempDir lateinit var directory: Path
     private val drop = CampaignDrop("d", "Reward", 30, 30, 1f, false, true, emptyList(), claimId = "instance", claimEvidenceKnown = true)
-    private val campaign = Campaign("c", "Campaign", "Game", drops = listOf(drop))
+    private val campaign = Campaign("c", "Campaign", "Game", linked = true, drops = listOf(drop))
 
     @Test fun `claim notifications follow committed transitions once and skip old inventory`() {
         val notices = mutableListOf<String>()
@@ -54,6 +54,8 @@ class ClaimHistoryStoreTest {
         store.reconcile("42", listOf(campaign))
         assertTrue(store.suppressed("42", "c", "d"))
         now = now.plusSeconds(301)
+        store.reconcile("42", listOf(campaign.copy(linked = false)))
+        assertTrue(store.suppressed("42", "c", "d"))
         store.reconcile("42", listOf(campaign.copy(drops = listOf(drop.copy(claimEvidenceKnown = false)))))
         assertTrue(store.suppressed("42", "c", "d"))
         store.reconcile("42", listOf(campaign))

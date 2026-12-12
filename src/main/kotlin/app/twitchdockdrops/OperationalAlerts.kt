@@ -29,6 +29,11 @@ internal class OperationalAlerts {
             return true
         }
         val account = snapshot.account
+        // A known ownership conflict is neither a watch incident nor proof of recovery.
+        if (snapshot.health.identityMismatch) {
+            idleSince = null
+            return
+        }
         if (account.state == LoginState.LoggedOut) {
             authIncident = false
             miningIncident = false
@@ -52,8 +57,8 @@ internal class OperationalAlerts {
             miningIncident = false
             return
         }
-        val watching = snapshot.currentChannel != null && snapshot.phase == RuntimePhase.Watching &&
-            snapshot.progressStatus !in setOf("unavailable", "malformed", "no_active_drop") && !account.browserProofExpired
+        val watching = account.isAuthenticated && !account.browserProofExpired && snapshot.miningActive &&
+            snapshot.currentChannel != null && snapshot.phase == RuntimePhase.Watching && snapshot.progressStatus == "confirmed"
         if (watching) {
             idleSince = null
             if (miningIncident && notify(OperationalAlert.Watching)) miningIncident = false

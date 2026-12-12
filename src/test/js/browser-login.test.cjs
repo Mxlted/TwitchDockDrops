@@ -31,9 +31,15 @@ function viewer(search = '') {
 test('approval shows only the current user code and closes the specific viewer', async () => {
   const c = viewer('?activation'); await tick();
   await c.driver.start(); assert.ok(c.calls.some(call => call.url.endsWith('/activate')));
-  c.status({id:'view',state:'interactive',mode:'activation',userCode:'FIXTURE'});
+  c.status({id:'view',state:'interactive',mode:'activation',userCode:'FIXTURE',remainingSeconds:419,codeExpiresAt:new Date().toISOString()});
   await c.driver.poll();
   assert.equal(c.element('userCode').textContent,'FIXTURE');
+  assert.match(c.element('status').textContent,/6:59 remaining in the approval browser.*Code expires at/);
+  c.status({id:'view',state:'capturing',mode:'activation',verificationExpiresAt:new Date().toISOString()});
+  await c.driver.poll();
+  assert.match(c.element('status').textContent,/Verification ends by/);
+  assert.doesNotMatch(c.element('status').textContent,/6:59|Code expires/);
+  assert.equal(c.element('userCode').textContent,'');
   assert.equal(c.element('finish').hidden,true);
   await c.element('cancel').handlers.click();
   assert.equal(c.calls.at(-1).body.id,'view');

@@ -72,7 +72,7 @@ test('a restarted JVM can replace an orphaned renewal but never an interactive l
   assert.equal(worker.status().id,'interactive');
 });
 
-function protocol({cached=false,serviceWorker=false,prefetch=false,cacheEvent=false,mismatch=false,replay=false,cookieStale=false,noPreviousCookie=false,noReturnedCookie=false,sdkFailure=null,rejected=false,wrongRequest=false}={}) {
+function protocol({cached=false,serviceWorker=false,prefetch=false,cacheEvent=false,mismatch=false,replay=false,cookieStale=false,noPreviousCookie=false,noReturnedCookie=false,sdkFailure=null,rejected=false,wrongRequest=false,throttle=false}={}) {
   const events = [], waiters = [];
   const emit = value => waiters.length ? waiters.shift()(value) : events.push(value);
   const data = {token:replay ? 'old-proof' : 'new-proof',expiration:(now+3600)*1000};
@@ -90,10 +90,11 @@ function protocol({cached=false,serviceWorker=false,prefetch=false,cacheEvent=fa
         emit({method:'Network.requestWillBeSent',params:{requestId:'i',request:{url:'https://gql.twitch.tv/integrity',method:'POST',
           headers:{...args.arguments[0].value,...(wrongRequest ? {'client-request-id':'wrong-request'} : {})}}}});
         if (cacheEvent) emit({method:'Network.requestServedFromCache',params:{requestId:'i'}});
-        emit({method:'Network.responseReceived',params:{requestId:'i',response:{url:'https://gql.twitch.tv/integrity',status:200,
+        emit({method:'Network.responseReceived',params:{requestId:'i',response:{url:'https://gql.twitch.tv/integrity',status:throttle ? 429 : 200,
+          headers:{'Retry-After':'600',private:'never-forward'},
           fromDiskCache:cached,fromServiceWorker:serviceWorker,fromPrefetchCache:prefetch}}});
         emit({method:'Network.loadingFinished',params:{requestId:'i'}});
-        return {result:{value:{status:200,data}}};
+        return {result:{value:{status:throttle ? 429 : 200,data}}};
       }
       if (method === 'Network.getCookies') return {cookies:noReturnedCookie ? [] : [{name:'KP_UIDz-ssn',domain:'k.twitchcdn.net',path:'/',secure:true,httpOnly:true,
         value:'rotated-sdk',expires:cookieStale ? now+3600 : now+86400}]};
@@ -316,4 +317,31 @@ test('worker requires saved account identity, accepts expired seed structurally 
   assert.equal(worker.status().error,'oauth_invalid'); assert.equal(worker.status().context,undefined);
   assert.ok(!JSON.stringify(worker.status()).includes('expired-cookie'));
   await worker.cancel();
+});
+test('worker preserves only bounded throttle deltas for recovery validation and correlated issuance', async () => {
+  const expired = seed();
+  expired.sdk_cookie.expires_at = now-60;
+  async function run(status, hint, issuance = false) {
+    const worker = new BrowserWorker({issue:(...args) => issuance
+      ? acquireSeed(protocol({throttle:true}),seed(),AbortSignal.timeout(1000))
+      : issueSeed(...args, {validateIdentity:(value,id,signal) =>
+          validateRecoveryIdentity(value,id,signal,async () => new Response('fictional-detail',{
+            status, headers:hint === null ? {} : {'Retry-After':hint,private:'never-forward'}
+          }))})});
+    try {
+      await worker.renew('local-check',expired,'123');
+      await worker.session.task;
+      const result = worker.status();
+      assert.equal(result.state,'failed');
+      assert.doesNotMatch(JSON.stringify(result),/fictional|never-forward|fixture|private/);
+      return result;
+    } finally { await worker.cancel(); }
+  }
+  for (const [hint,seconds] of [['15',15],['600',600],[null,15],['-2',15],['invalid',15],['9999999999',604800]]) {
+    const status = await run(429,hint);
+    assert.equal(status.error,'rate_limited');
+    assert.equal(status.retryAfterSeconds,seconds);
+  }
+  assert.equal((await run(429,null,true)).retryAfterSeconds,600);
+  assert.equal((await run(503,'600')).retryAfterSeconds,undefined);
 });

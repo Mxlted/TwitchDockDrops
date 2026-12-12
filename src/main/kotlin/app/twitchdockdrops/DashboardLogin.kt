@@ -29,13 +29,18 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
 
     fun view(): JsonObject = status.let { view -> buildJsonObject {
         put("id", view.id); put("state", view.state); put("error", view.error)
-        if (view.state in setOf("starting", "interactive", "capturing")) view.deadline?.let {
+        if (view.approval == null && view.state in setOf("starting", "interactive", "capturing")) view.deadline?.let {
             put("remainingSeconds", ((it - System.currentTimeMillis()) / 1000).coerceIn(0, 960))
         }
         view.approval?.let { generation ->
             put("mode", "activation")
-            if (view.state in setOf("interactive", "starting")) {
-                runtime.tvApprovalAccount(generation)?.oauthCode?.let { put("userCode", it) }
+            val account = runtime.tvApprovalAccount(generation)
+            if (view.state in setOf("interactive", "starting") && account?.oauthCode != null) {
+                put("userCode", account.oauthCode)
+                account.expiresAt?.let { put("codeExpiresAt", it.toString()) }
+                view.deadline?.let { put("remainingSeconds", ((it - System.currentTimeMillis()) / 1000).coerceIn(0, 480)) }
+            } else if (view.state == "capturing") {
+                account?.verificationExpiresAt?.let { put("verificationExpiresAt", it.toString()) }
             }
         }
     } }
@@ -127,8 +132,11 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
                                 val response = workerStatus()
                                 check(response["id"]?.jsonPrimitive?.content == id)
                                 when (response["state"]?.jsonPrimitive?.content) {
-                                    "starting" -> publish(id, "starting")
-                                    "interactive" -> publish(id, "interactive")
+                                    "starting", "interactive" -> {
+                                        val deadline = (response["deadline"] as? JsonPrimitive)?.takeUnless { it.isString }
+                                            ?.longOrNull?.takeIf { it in 1..(System.currentTimeMillis() + 480_000) }
+                                        publish(id, response.getValue("state").jsonPrimitive.content, deadline = deadline)
+                                    }
                                     else -> throw LoginFailure("The approval browser closed. You can still enter a valid code on twitch.tv/activate.")
                                 }
                             }
@@ -181,6 +189,7 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
     }
 
     private fun interactive(view: View): Boolean = view.state == "interactive" &&
+        (view.deadline == null || view.deadline > System.currentTimeMillis()) &&
         (view.approval == null || runtime.tvApprovalAccount(view.approval)?.oauthCode != null)
 
     fun command(action: String, body: JsonObject) {

@@ -22,16 +22,22 @@ function showError(message) { byId('error').textContent = message; byId('error')
 function paint(next) {
   state = next.state;
   approval = next.id ? next.mode === 'activation' : approvalRequested;
-  byId('instructions').textContent = approval ? 'Enter your code on Twitch below and approve access. This page updates when Twitch confirms your account.' :
+  byId('instructions').textContent = approval && state === 'capturing' ? 'Twitch approved the code. The server is checking your account and Drops inventory.' :
+    approval ? 'Enter your code on Twitch below and approve access. This page updates when Twitch confirms your account.' :
     'Sign in on Twitch below, complete verification, then select Finish sign-in.';
   byId('approvalCode').hidden = !approval || !next.userCode;
   byId('userCode').textContent = approval ? next.userCode || '' : '';
   byId('status').textContent = approval && state === 'interactive' ? 'Waiting for your approval on Twitch.' :
     approval && state === 'ready' ? 'Connected. The server will renew this login. You can return to the dashboard.' :
     text[state] || 'Browser service is unavailable.';
-  if (Number.isFinite(next.remainingSeconds) && ['interactive','capturing'].includes(state)) {
+  if (Number.isFinite(next.remainingSeconds) && ['starting','interactive','capturing'].includes(state)) {
     const remaining = Math.max(0,next.remainingSeconds);
-    byId('status').textContent += ` ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')} remaining in this step.`;
+    byId('status').textContent += ` ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')} remaining in ${approval ? 'the approval browser' : 'this step'}.`;
+  }
+  const end = state === 'capturing' ? next.verificationExpiresAt : next.codeExpiresAt;
+  if (approval && typeof end === 'string' && Number.isFinite(Date.parse(end))) {
+    const time = new Date(end).toLocaleTimeString();
+    byId('status').textContent += state === 'capturing' ? ` Verification ends by ${time}.` : ` Code expires at ${time}.`;
   }
   byId('start').disabled = ['starting','interactive','capturing','unavailable'].includes(state);
   byId('start').textContent = approvalRequested ? 'Open approval browser' : state === 'idle' ? 'Start sign-in' : 'Restart sign-in';

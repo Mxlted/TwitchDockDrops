@@ -114,10 +114,11 @@ test('an approved TV code shows verification while a connected empty inventory h
   assert.match(c.renderCampaigns(data), /latest check returned no timed campaigns/);
   data.snapshot.inventoryComplete = false;
   assert.match(c.renderCampaigns(data), /coverage is still incomplete/);
-  data.snapshot.account = {state:'verifying', method:'android_tv', authenticated:false, statusText:'Checking your Twitch account'};
+  data.snapshot.account = {state:'verifying', method:'android_tv', authenticated:false, verificationExpiresAt:new Date().toISOString(), statusText:'Checking your Twitch account'};
   data.snapshot.phase = 'waitingfornetwork';
   const view = c.renderOverview(data);
   assert.match(view, /Twitch approved/);
+  assert.match(view, /Verification ends by/);
   assert.doesNotMatch(view, /Copy code|Request a new TV code|Open Twitch activation/);
   data.snapshot.account.state = 'renewing';
   data.snapshot.phase = 'stopped';

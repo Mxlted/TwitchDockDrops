@@ -40,6 +40,25 @@ export class RenewalOAuthInvalid extends Error {
   constructor() { super('Saved authorization is invalid'); }
 }
 
+export class RenewalIdentityMismatch extends Error {
+  constructor() { super('Renewal identity unavailable'); }
+}
+
+// Keep only a bounded delta. Neither the header nor upstream content crosses the bridge.
+export class RenewalThrottled extends Error {
+  constructor(value) {
+    super('Renewal throttled');
+    const hint = typeof value === 'string' ? value.trim() : '';
+    let seconds = 15;
+    if (/^[0-9]+$/.test(hint)) seconds = Number(hint);
+    else if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(hint)) {
+      const remaining = Math.ceil((Date.parse(hint) - Date.now()) / 1000);
+      if (remaining > 0) seconds = remaining;
+    }
+    this.retryAfterSeconds = Math.min(604800, Math.max(1, seconds));
+  }
+}
+
 // Recovery must establish the saved account before any SDK state is created or installed.
 export async function validateRecoveryIdentity(seed, userId, parentSignal, request = fetch) {
   if (typeof userId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(userId)) throw Error('Invalid renewal identity');
@@ -51,6 +70,7 @@ export async function validateRecoveryIdentity(seed, userId, parentSignal, reque
       headers:{Authorization:seed.headers.authorization},signal});
     signal.throwIfAborted();
     if (response.status === 401) throw new RenewalOAuthInvalid();
+    if (response.status === 429) throw new RenewalThrottled(response.headers.get('retry-after'));
     if (response.status !== 200 || !response.body) throw Error('Renewal identity unavailable');
     const chunks = []; let size = 0;
     for await (const chunk of response.body) {
@@ -59,13 +79,16 @@ export async function validateRecoveryIdentity(seed, userId, parentSignal, reque
       chunks.push(chunk);
     }
     const account = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if ((typeof account?.client_id === 'string' && account.client_id && account.client_id !== seed.headers['client-id']) ||
+        (typeof account?.user_id === 'string' && /^[1-9][0-9]{0,19}$/.test(account.user_id) && account.user_id !== userId))
+      throw new RenewalIdentityMismatch();
     if (account?.client_id !== seed.headers['client-id'] || account?.user_id !== userId ||
         typeof account.login !== 'string' || !/^[a-zA-Z0-9_]{1,25}$/.test(account.login) ||
         !Number.isInteger(account.expires_in) || account.expires_in <= 0) throw Error('Renewal identity unavailable');
     signal.throwIfAborted();
   } catch (error) {
     parentSignal.throwIfAborted();
-    if (error instanceof RenewalOAuthInvalid) throw error;
+    if (error instanceof RenewalOAuthInvalid || error instanceof RenewalThrottled || error instanceof RenewalIdentityMismatch) throw error;
     throw Error('Renewal identity unavailable');
   } finally { await response?.body?.cancel().catch(() => {}); }
 }
@@ -105,7 +128,7 @@ const ISSUE = `async function(headers, sdk) {
         const r = await fetch('https://gql.twitch.tv/integrity', {
           method:'POST', headers, body:null, credentials:'omit', mode:'cors', redirect:'error', signal:AbortSignal.timeout(30000)
         });
-        finish({status:r.status, data:await r.json()});
+        finish({status:r.status, data:r.status === 200 ? await r.json() : null});
       } catch { finish({failure:'sdk_fetch'}); }
     }, {once:true});
     const script = document.createElement('script');
@@ -136,7 +159,15 @@ export async function acquireSeed(cdp, seed, signal, initial = false) {
         if (Object.entries(headers).every(([key,value]) => observed[key] === value)) posts.add(id);
       }
       else if (method === 'Network.requestServedFromCache') cached.add(id);
-      else if (method === 'Network.responseReceived' && posts.has(id)) responses.set(id,p.response);
+      else if (method === 'Network.responseReceived' && posts.has(id)) {
+        const response = p.response;
+        if (response.url === INTEGRITY && response.status === 429 && !cached.has(id) &&
+            !response.fromDiskCache && !response.fromServiceWorker && !response.fromPrefetchCache) {
+          const retry = Object.entries(response.headers || {}).find(([key]) => key.toLowerCase() === 'retry-after');
+          throw new RenewalThrottled(retry?.[1]);
+        }
+        responses.set(id,response);
+      }
       else if (method === 'Network.loadingFailed' && posts.has(id)) throw new SeedFailure('sdk_fetch');
       else if (method === 'Network.loadingFinished' && posts.has(id)) {
         const response = responses.get(id);
@@ -170,6 +201,12 @@ export async function acquireSeed(cdp, seed, signal, initial = false) {
       arguments:[{value:headers},{value:SDK_URL}],awaitPromise:true,returnByValue:true},110000);
     const data = result.result?.value?.data;
     if (result.exceptionDetails) throw new SeedFailure('sdk_script');
+    // The page callback can beat the correlated response event. Never trust page-supplied headers.
+    if (result.result?.value?.status === 429) {
+      for (let i = 0; i < 20 && !failure; i++) await sleep(25,undefined,{signal});
+      if (!(failure instanceof RenewalThrottled)) throw new RenewalThrottled();
+    }
+    if (failure instanceof RenewalThrottled) throw failure;
     if (result.result?.value?.failure) throw new SeedFailure(result.result.value.failure);
     if (result.result?.value?.status !== 200 || !data) throw new SeedFailure('sdk_rejected');
     await waitFor(() => proof);

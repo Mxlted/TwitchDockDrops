@@ -10,14 +10,15 @@ import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
 import com.nathan.twitchdropsminer.android.data.model.TwitchWebClientId
 import com.nathan.twitchdropsminer.android.data.model.capabilities
 import com.nathan.twitchdropsminer.android.data.model.inEarningOrder
+import com.nathan.twitchdropsminer.android.data.model.quarantineDrops
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.time.Instant
 import java.time.format.DateTimeFormatterBuilder
 import java.util.Base64
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -154,6 +155,7 @@ class TwitchApiException(
     val httpStatus: Int? = null,
     val retryAfterSeconds: Long? = null,
     val integrityRejected: Boolean = false,
+    val identityMismatch: Boolean = false,
 ) : IllegalStateException(message, cause)
 
 data class CampaignInventory(
@@ -175,7 +177,7 @@ interface TwitchApi {
     suspend fun requestDeviceCode(deviceId: String): DeviceAuthorization
     suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult
     suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession = error("TV renewal unavailable.")
-    suspend fun validateDropsAccess(session: StoredTwitchSession) { error("Direct Drops validation unavailable.") }
+    suspend fun validateDropsAccess(session: StoredTwitchSession): ValidatedToken = error("Direct Drops validation unavailable.")
     suspend fun validateTvAccountInventory(session: StoredTwitchSession) { error("TV account inventory unavailable.") }
     suspend fun validateAccessToken(accessToken: String): ValidatedToken
     suspend fun validateSession(session: StoredTwitchSession): ValidatedToken = validateAccessToken(session.accessToken)
@@ -484,18 +486,18 @@ class TwitchApiClient(
     override suspend fun validateSession(session: StoredTwitchSession): ValidatedToken =
         validateToken(session.accessToken, sessionClientId(session)).also {
             if (it.userId != session.userId) throw TwitchApiException(
-                TwitchApiErrorType.UnexpectedResponse, "Twitch session account mismatch; reconnect Twitch.")
+                TwitchApiErrorType.UnexpectedResponse, "Twitch session account mismatch. Saved login preserved.", identityMismatch = true)
         }
 
     private fun sessionClientId(session: StoredTwitchSession): String {
         return com.nathan.twitchdropsminer.android.data.model.SessionCapabilities.from(session).oauthClientId
     }
 
-    override suspend fun validateDropsAccess(session: StoredTwitchSession) {
-        validateSession(session)
+    override suspend fun validateDropsAccess(session: StoredTwitchSession): ValidatedToken {
+        val identity = validateSession(session)
         if (sessionClientId(session) == TwitchTvClientId) {
             validateTvAccountInventory(session)
-            return
+            return identity
         }
         val inventory = gql(session, TwitchOperation.Inventory.request())
         val campaigns = gql(session, TwitchOperation.Campaigns.request())
@@ -504,6 +506,7 @@ class TwitchApiClient(
             campaigns.path("data", "currentUser")["dropCampaigns"] !is JsonArray) {
             throw IllegalStateException("Experimental Android TV login cannot access direct Twitch Inventory and Campaigns. Browser login is required; existing credentials were preserved.")
         }
+        return identity
     }
 
     override suspend fun validateTvAccountInventory(session: StoredTwitchSession) {
@@ -538,6 +541,9 @@ class TwitchApiClient(
     override suspend fun validateBrowserContext(context: BrowserSessionContext): StoredTwitchSession {
         context.requireFresh()
         val identity = validateToken(context.accessToken, TwitchWebClientId)
+        val expected = currentCoroutineContext()[ExpectedBrowserAccount]?.userId
+        if (expected != null && expected != identity.userId)
+            throw TwitchApiException(TwitchApiErrorType.UnexpectedResponse, "Browser account mismatch.", identityMismatch = true)
         val session = StoredTwitchSession(context.accessToken, identity.userId, context.deviceId, Instant.now(), context,
             username = identity.username, tokenExpiresAt = identity.expiresAt)
         val inventory = gql(session, TwitchOperation.Inventory.request())
@@ -586,7 +592,7 @@ class TwitchApiClient(
                 if (clientId != expectedClientId) {
                     throw TwitchApiException(
                         TwitchApiErrorType.UnexpectedResponse,
-                        "Twitch session belongs to a different client. Reconnect Twitch; saved credentials were preserved.",
+                        "Twitch session belongs to a different client. Saved credentials were preserved.", identityMismatch = true,
                     )
                 }
                 val userId = root["user_id"].asRequiredNonBlank("user_id")
@@ -624,28 +630,20 @@ class TwitchApiClient(
         val upstreamDiagnostics = inventoryResponse.graphQlDiagnostics("Inventory")
         val inventory = inventoryResponse.path("data", "currentUser", "inventory")
         val inProgress = inventory["dropCampaignsInProgress"].requiredInventoryArray()
+        val evidence = InventoryEvidence()
+        val primary = evidence.inspect(inventoryResponse, inProgress, summaries = false)
         val rejected = mutableListOf<String>()
-        if ("gameEventDrops" in inventory && inventory["gameEventDrops"] !is JsonArray)
-            rejected += "Historical awards unavailable."
-        fun JsonArray.checkedCampaigns(): List<JsonObject> {
-            val seen = mutableSetOf<String>()
-            return mapNotNull { row ->
-                val item = row as? JsonObject
-                val id = item?.get("id").asStringOrNull()
-                if (id.isNullOrBlank() || !seen.add(id)) {
-                    if (rejected.size < MaxInventoryDiagnostics) rejected += "Invalid or duplicate campaign record."
-                    null
-                } else item
-            }
+        val awards = inventory["gameEventDrops"] as? JsonArray
+        if (awards == null && "gameEventDrops" in inventory) rejected += "Historical awards unavailable."
+        val claimedBenefits = mutableMapOf<String, Instant>()
+        if (evidence.awardsUsable) for (benefit in awards.orEmpty()) {
+            val obj = benefit.asObjectOrNull()
+            val id = obj?.get("id").inventoryId()
+            val awardedAt = obj?.get("lastAwardedAt").asInstantOrNull()
+            if (id == null || awardedAt == null) {
+                if (rejected.isEmpty()) rejected += "Invalid historical award."
+            } else claimedBenefits[id] = maxOf(claimedBenefits[id] ?: Instant.MIN, awardedAt)
         }
-        val claimedBenefits = inventory["gameEventDrops"].asArray()
-            .mapNotNull { benefit ->
-                val obj = benefit.asObjectOrNull() ?: return@mapNotNull null
-                val id = obj["id"].asStringOrNull() ?: return@mapNotNull null
-                val awardedAt = obj["lastAwardedAt"].asInstantOrNull() ?: return@mapNotNull null
-                id to awardedAt
-            }
-            .toMap()
 
         val campaignsResponse = gql(session, TwitchOperation.Campaigns.request())
         val listing = mapRewardCampaigns(campaignsResponse.path("data")["rewardCampaignsAvailableToUser"])
@@ -657,39 +655,34 @@ class TwitchApiClient(
         } else null
         val rewardListing = rewardProgress?.let(listing::withGrantCounts) ?: listing
         val campaignDiagnostics = campaignsResponse.graphQlDiagnostics("Campaign list")
-        val availableSummaries = campaignsResponse.path("data", "currentUser")["dropCampaigns"].requiredInventoryArray()
-            .checkedCampaigns()
-            .onEach { if (it["status"].asStringOrNull() == null && rejected.size < MaxInventoryDiagnostics)
-                rejected += "Campaign status missing." }
-            .filter { it["status"].asStringOrNull() in setOf("ACTIVE", "UPCOMING") }
-        val available = availableSummaries.mapConcurrent(MaxConcurrentTwitchLookups) { summary ->
-            if (summary.hasSufficientCampaignDetails()) {
-                summary
-            } else {
-                fetchCampaignDetails(session, summary["id"].asStringOrNull())
-                    ?.let { details -> mergeJson(summary, details) }
-                    ?: summary
-            }
+        val rows = campaignsResponse.path("data", "currentUser")["dropCampaigns"].requiredInventoryArray()
+        val summaries = evidence.inspect(campaignsResponse, rows, summaries = true)
+        // Workers only fetch. Apply all evidence in one pass before choosing either projection.
+        val available = summaries.mapConcurrent(MaxConcurrentTwitchLookups) { summary ->
+            val id = requireNotNull(summary["id"].inventoryId())
+            summary to if (summary.hasSufficientCampaignDetails() || evidence.rejected(id)) null
+                else fetchCampaignDetails(session, id)
+        }.map { (summary, response) ->
+            val id = requireNotNull(summary["id"].inventoryId())
+            if (summary.hasSufficientCampaignDetails() || evidence.rejected(id)) summary
+            else evidence.inspectDetail(id, response)?.let { mergeJson(summary, it) } ?: summary
         }
-        val merged = mergeCampaignRecords(
-            primary = inProgress.checkedCampaigns(),
-            secondary = available,
-        )
-
-        val mappings = merged.map { campaign ->
-            TwitchCampaignMapper.mapCampaign(campaign, claimedBenefits)
+        val merged = mergeCampaignRecords(primary, available)
+        val mappings = merged.filterNot { evidence.rejected(requireNotNull(it["id"].inventoryId())) }.map { campaign ->
+            TwitchCampaignMapper.mapCampaign(evidence.withPrerequisites(campaign), claimedBenefits, evidence.drops)
         }
+        if (evidence.partial) rejected += "Invalid, ambiguous or incomplete inventory evidence."
         val parsed = mappings.mapNotNull(CampaignMappingResult::campaign).sortedWith(
             compareByDescending<Campaign> { it.active }
                 .thenByDescending { it.linked }
-            .thenBy { it.endsAt ?: Instant.MAX },
+                .thenBy { it.endsAt ?: Instant.MAX },
         )
         val diagnostics = (
             upstreamDiagnostics +
                 campaignDiagnostics + rejected +
                 mappings.flatMap(CampaignMappingResult::diagnostics)
             ).take(MaxInventoryDiagnostics)
-        if ((merged.isNotEmpty() || rejected.isNotEmpty()) && parsed.isEmpty()) {
+        if (mappings.isNotEmpty() && parsed.isEmpty()) {
             throw TwitchApiException(
                 TwitchApiErrorType.UnexpectedResponse,
                 "Twitch inventory contained ${merged.size} campaign records but none could be parsed safely. " +
@@ -731,7 +724,7 @@ class TwitchApiClient(
                         put("dropID", campaignId)
                     },
                 ),
-            ).path("data", "user")["dropCampaign"].asObjectOrNull()
+            )
         }.getOrNullUnlessInvalidToken()
     }
 
@@ -805,7 +798,10 @@ class TwitchApiClient(
         limit: Int,
         followedChannels: List<Channel>,
     ): List<Channel> {
+        val search = currentCoroutineContext()[ParticipantSearch]
         val participants = campaign.allowedChannels.distinctBy { it.login.lowercase() }
+            .filter { it.id !in search?.skipped.orEmpty() && isChannelAllowed(session.userId, it.id) }
+        if (participants.isEmpty()) return emptyList()
         val hints = campaign.tvParticipantHints?.takeIf { it.recent(Instant.now()) }
         val allowed = if (participants.size > MaxAclChannelChecks && hints != null) {
             participants.sortedByDescending { hints.loginsById[it.id].equals(it.login, ignoreCase = true) }
@@ -825,6 +821,14 @@ class TwitchApiClient(
         var pageFailure: Throwable? = null
         val key = session.userId to campaign.id
         val offset = synchronized(participantOffsets) { participantOffsets[key] ?: 0 }
+        fun advance(checked: Int) {
+            if (allowed.size > MaxAclChannelChecks) synchronized(participantOffsets) {
+                if ((participantOffsets[key] ?: 0) == offset) {
+                    participantOffsets[key] = (offset + checked) % allowed.size
+                    if (participantOffsets.size > 500) participantOffsets.remove(participantOffsets.keys.first())
+                }
+            }
+        }
         val candidates = if (allowed.size <= MaxAclChannelChecks) allowed else
             List(MaxAclChannelChecks) { allowed[(offset + it) % allowed.size] }
         for ((index, page) in candidates.chunked(pageSize).withIndex()) {
@@ -833,23 +837,24 @@ class TwitchApiClient(
                 .firstOrNull { it.httpStatus == 429 || it.integrityRejected }?.let { throw it }
             val primary = attempts.mapNotNull { it.getOrNullUnlessInvalidToken() }
             if (primary.isNotEmpty()) {
+                // Callers applying their own skips after lookup must still make forward progress.
+                // Runtime searches already removed cooldowns and can keep a successful page.
+                if (search == null) advance((index + 1) * pageSize)
                 // Keep the ordinary eligible page. Later followed participants may compete for
                 // matching rewards, but cannot displace channels before the selector sees them.
                 val remainingFollows = candidates.drop((index + 1) * pageSize).filter(::isFollowed)
                 if (remainingFollows.isEmpty()) return primary
                 val extra = withTimeoutOrNull(10_000) {
-                    checkParticipants(remainingFollows).mapNotNull { it.getOrNullUnlessInvalidToken() }
+                    val followed = checkParticipants(remainingFollows)
+                    followed.mapNotNull { it.exceptionOrNull() as? TwitchApiException }
+                        .firstOrNull { it.httpStatus == 429 || it.integrityRejected }?.let { throw it }
+                    followed.mapNotNull { it.getOrNullUnlessInvalidToken() }
                 }
                 return primary + extra.orEmpty()
             }
             if (attempts.all { it.isFailure }) pageFailure = attempts.first().exceptionOrNull()
         }
-        if (allowed.size > MaxAclChannelChecks) synchronized(participantOffsets) {
-            if ((participantOffsets[key] ?: 0) == offset) {
-                participantOffsets[key] = (offset + MaxAclChannelChecks) % allowed.size
-                if (participantOffsets.size > 500) participantOffsets.remove(participantOffsets.keys.first())
-            }
-        }
+        advance(candidates.size)
         pageFailure?.let { throw it }
         return emptyList()
     }
@@ -1198,7 +1203,7 @@ class TwitchApiClient(
                     ?: throw TwitchApiException(TwitchApiErrorType.Network, "Twitch session validation timed out.")
             } else verify()
         } catch (error: TwitchApiException) {
-            if (error.type == TwitchApiErrorType.InvalidToken) throw error
+            if (error.type == TwitchApiErrorType.InvalidToken || error.identityMismatch) throw error
             throw TwitchApiException(
                 TwitchApiErrorType.Http,
                 "Twitch GraphQL rejected the request ($reason), but the rejection " +
@@ -1396,8 +1401,9 @@ internal object TwitchCampaignMapper {
     fun mapCampaign(
         campaign: JsonObject,
         claimedBenefits: Map<String, Instant>,
+        rejectedDrops: Set<String> = emptySet(),
     ): CampaignMappingResult {
-        val campaignId = campaign["id"].asStringOrNull()?.trim().orEmpty()
+        val campaignId = campaign["id"].inventoryId().orEmpty()
         if (campaignId.isEmpty()) {
             return CampaignMappingResult(null, listOf("Campaign record is missing a nonblank id."))
         }
@@ -1422,20 +1428,30 @@ internal object TwitchCampaignMapper {
         if (dropElement == null || dropElement == JsonNull) {
             diagnostics += "Campaign omitted its drop list; retained as partial data."
         }
+        val invalid = mutableSetOf<String>()
+        val seen = mutableSetOf<String>()
         val drops = dropElement.asArray().mapIndexedNotNull { index, element ->
             val obj = element.asObjectOrNull()
             if (obj == null) {
                 diagnostics += "Campaign drop ${index + 1} is not an object."
                 null
             } else {
+                val id = obj["id"].inventoryId()
+                val instance = obj.path("self")["dropInstanceID"]
+                if (id != null && (id in rejectedDrops || !seen.add(id) || (instance != null && instance != JsonNull && instance.inventoryId() == null))) {
+                    invalid += id
+                    diagnostics += "Invalid or duplicate reward evidence."
+                }
                 runCatching { obj.toCampaignDrop(claimedBenefits) }
                     .onFailure { diagnostics += "Campaign drop ${index + 1} is invalid." }
                     .getOrNull()
             }
         }.inEarningOrder()
         return runCatching {
+            val mapped = campaign.toCampaign(claimedBenefits, drops).quarantineDrops(invalid)
+            if (mapped.drops.any { it.stale } && diagnostics.isEmpty()) diagnostics += "Incomplete prerequisite evidence."
             CampaignMappingResult(
-                campaign.toCampaign(claimedBenefits, drops),
+                mapped,
                 diagnostics.take(MaxInventoryDiagnostics),
             )
         }.getOrElse {
@@ -1530,7 +1546,7 @@ private fun JsonObject.toCampaign(
     val startsAt = optionalWindow("startAt")
     val endsAt = optionalWindow("endAt")
     require(startsAt == null || endsAt == null || startsAt < endsAt)
-    val status = this["status"].asStringOrNull()
+    val status = this["status"]?.let { requireNotNull(it.inventoryId()) }
     require(status == null || status in setOf("ACTIVE", "UPCOMING", "EXPIRED"))
     val linkUrl = this["accountLinkURL"].asStringOrNull()
     val self = this["self"]?.takeUnless { it == JsonNull }?.jsonObject
@@ -1552,7 +1568,7 @@ private fun JsonObject.toCampaign(
             ?: game?.get("name").asStringOrNull()
             ?: "Unknown game",
         gameBoxArtUrl = game?.get("boxArtURL").asStringOrNull(),
-        gameId = game?.get("id").asStringOrNull(),
+        gameId = game?.get("id")?.takeUnless { it is JsonNull }?.let { requireNotNull(it.inventoryId()) },
         campaignUrl = "https://www.twitch.tv/drops/campaigns?dropID=${this["id"].asString()}",
         linkUrl = linkUrl,
         startsAt = startsAt,
@@ -1602,7 +1618,7 @@ private fun mergeCampaignRecords(
 }
 
 private fun JsonObject.toCampaignDrop(claimedBenefits: Map<String, Instant>): CampaignDrop {
-    val dropId = this["id"].asStringOrNull()?.trim()?.takeIf(String::isNotEmpty)
+    val dropId = this["id"].inventoryId()
         ?: throw IllegalArgumentException("missing a nonblank id")
     val benefits = this["benefitEdges"].asArray().map { benefit ->
         benefit.asObjectOrNull()?.toDropReward() ?: DropReward("Reward", "UNKNOWN")
@@ -1611,15 +1627,15 @@ private fun JsonObject.toCampaignDrop(claimedBenefits: Map<String, Instant>): Ca
     val endsAt = optionalWindow("endAt")
     require(startsAt == null || endsAt == null || startsAt < endsAt)
     val reportedMinutes = this.path("self")["currentMinutesWatched"]?.takeUnless { it == JsonNull }?.let {
-        it.asIntOrNull()?.takeIf { minutes -> minutes >= 0 }
+        (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.intOrNull?.takeIf { minutes -> minutes >= 0 }
             ?: throw IllegalArgumentException("currentMinutesWatched is not a nonnegative integer")
     }
     val currentMinutes = reportedMinutes ?: 0
-    val requiredMinutes = this["requiredMinutesWatched"].asIntOrNull()
+    val requiredMinutes = (this["requiredMinutesWatched"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
         ?: throw IllegalArgumentException("requiredMinutesWatched is not an integer")
     require(requiredMinutes >= 0) { "requiredMinutesWatched is negative" }
-    val self = this["self"].asObjectOrNull()
-    val claimId = self?.get("dropInstanceID").asStringOrNull()
+    val self = this["self"]?.takeUnless { it is JsonNull }?.jsonObject
+    val claimId = self?.get("dropInstanceID").inventoryId()
     val claimFlag = self?.get("isClaimed")?.takeUnless { it == JsonNull }?.let {
         require(it is JsonPrimitive && !it.isString)
         requireNotNull(it.booleanOrNull)
@@ -1650,7 +1666,7 @@ private fun JsonObject.toCampaignDrop(claimedBenefits: Map<String, Instant>): Ca
         claimId = claimId,
         claimEvidenceKnown = claimFlag != null,
         preconditionDropIds = this["preconditionDrops"]?.takeUnless { it is JsonNull }?.jsonArray.orEmpty()
-            .map { requireNotNull(it.jsonObject["id"].asStringOrNull()?.takeIf(String::isNotBlank)) },
+            .map { requireNotNull(it.jsonObject["id"].inventoryId()) },
     )
 }
 
@@ -1662,14 +1678,14 @@ private fun JsonObject.toDropReward(): DropReward =
         ),
         imageUrl = this.path("benefit")["imageAssetURL"].asStringOrNull()
             ?: this["imageAssetURL"].asStringOrNull(),
-        id = this.path("benefit")["id"].asStringOrNull(),
+        id = this.path("benefit")["id"]?.let { requireNotNull(it.inventoryId()) },
     )
 
 private fun JsonObject.toAllowedChannel(): Channel {
     val login = requireNotNull((this["login"] ?: this["name"] ?: this["displayName"])
         .asStringOrNull()?.takeIf(String::isNotBlank))
     return Channel(
-        id = this["id"].asLong(0L),
+        id = requireNotNull(this["id"].inventoryId()?.toLongOrNull()?.takeIf { it > 0 }),
         name = this["displayName"].asString(this["name"].asString(login)),
         aclBased = true,
         login = login,
@@ -1745,7 +1761,7 @@ private fun JsonElement?.asStringOrNull(): String? =
     (this as? JsonPrimitive)?.contentOrNull
 
 private fun JsonElement?.asRequiredNonBlank(fieldName: String): String =
-    asStringOrNull()?.trim()?.takeIf(String::isNotEmpty)
+    (this as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf(String::isNotEmpty)
         ?: throw IllegalStateException("Twitch response is missing $fieldName.")
 
 private fun JsonElement?.asInt(default: Int): Int =
@@ -1867,4 +1883,13 @@ internal class SessionSignals(
     val integrityRejected: suspend () -> Unit,
 ) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<SessionSignals>
+}
+
+/** A renewal, unlike a new login, may not query Drops for a different identity. */
+internal class ExpectedBrowserAccount(val userId: String) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ExpectedBrowserAccount>
+}
+/** A snapshot of the runtime's cooldowns. Never widen an exhausted allow-list to directory search. */
+internal class ParticipantSearch(val skipped: Set<Long>) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ParticipantSearch>
 }

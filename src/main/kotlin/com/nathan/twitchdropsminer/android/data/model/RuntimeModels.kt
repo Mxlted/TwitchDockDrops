@@ -26,6 +26,7 @@ data class SessionHealth(
     val nextRenewalAt: Instant? = null,
     val validationIssue: String? = null,
     val renewing: Boolean = false,
+    internal val identityMismatch: Boolean = false,
 )
 
 data class RuntimeSnapshot(

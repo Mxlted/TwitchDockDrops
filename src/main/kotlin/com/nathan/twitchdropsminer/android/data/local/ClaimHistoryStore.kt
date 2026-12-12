@@ -3,6 +3,7 @@ package com.nathan.twitchdropsminer.android.data.local
 import app.twitchdockdrops.storage.AtomicFiles
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
+import com.nathan.twitchdropsminer.android.data.model.uniqueEvidence
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
@@ -102,7 +103,7 @@ class ClaimHistoryStore(
         var records = load(account)
         val before = records
         val recovered = mutableListOf<Pair<Campaign, CampaignDrop>>()
-        for (campaign in campaigns) for (drop in campaign.drops) {
+        for (campaign in campaigns.uniqueEvidence()) for (drop in campaign.drops) {
             if (campaign.stale || drop.stale || !campaign.accountStateUsable) continue
             val previous = records.firstOrNull { it.matches(campaign.id, drop.id) }
             if (previous?.get("state")?.jsonPrimitive?.content == "confirmed") continue
@@ -110,6 +111,7 @@ class ClaimHistoryStore(
                 records = records.filterNot { it.matches(campaign.id, drop.id) } + record(campaign, drop, "confirmed")
                 if (previous != null) recovered += campaign to drop
             } else if (previous != null && drop.claimEvidenceKnown && drop.canClaim && !drop.claimId.isNullOrBlank() &&
+                campaign.isDropUnlocked(drop) && !campaign.awaitsAccountLink(drop) &&
                 !now().isBefore(Instant.parse(previous.getValue("recordedAt").jsonPrimitive.content).plus(cooldown))) {
                 // Explicit unclaimed, still-claimable inventory after cooldown permits a new attempt.
                 records = records.filterNot { it.matches(campaign.id, drop.id) }

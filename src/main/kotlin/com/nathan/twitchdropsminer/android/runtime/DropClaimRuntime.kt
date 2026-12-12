@@ -37,7 +37,8 @@ internal object DropClaimResolver {
         campaign: Campaign,
         drop: CampaignDrop,
     ): DropClaimPreparation {
-        if (campaign.stale || drop.stale || !campaign.accountStateUsable || !campaign.isDropUnlocked(drop)) {
+        if (campaign.stale || drop.stale || !campaign.accountStateUsable ||
+            !drop.eligibleByFilter || !campaign.isDropUnlocked(drop)) {
             return DropClaimPreparation.NotClaimable("Waiting for fresh inventory and prerequisite claims.")
         }
         if (drop.isClaimed) {
@@ -195,15 +196,22 @@ internal class DropClaimHandler(
     @Volatile var paused = false
         private set
 
-    fun reconcile(account: String, campaigns: List<Campaign>) {
+    fun reconcile(session: StoredTwitchSession, campaigns: List<Campaign>) {
         try {
-            history?.reconcile(account, campaigns)
+            history?.reconcile(session.userId, campaigns)
             paused = false
         } catch (_: Exception) { paused = true }
+        if (waiting.isEmpty()) return
         for (campaign in campaigns) {
-            if (campaign.stale || !campaign.accountStateUsable || !campaign.linked || !campaign.linkStatusKnown) continue
-            for (drop in campaign.drops) if (!drop.stale && (drop.isClaimed || drop.canClaim || drop.hasCompletedProgress))
-                waiting.remove(campaign.id to drop.id)
+            if (campaign.stale || !campaign.accountStateUsable) continue
+            for (drop in campaign.drops) {
+                val key = campaign.id to drop.id
+                if (drop.stale || key !in waiting) continue
+                if (drop.isClaimed || (campaign.linkStatusKnown && campaign.linked &&
+                    DropClaimResolver.prepare(session, campaign, drop) is DropClaimPreparation.Ready)) {
+                    waiting.remove(key)
+                }
+            }
         }
     }
 

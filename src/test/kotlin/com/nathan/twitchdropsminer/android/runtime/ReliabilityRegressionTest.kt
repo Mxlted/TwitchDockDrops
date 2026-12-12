@@ -1,29 +1,23 @@
 package com.nathan.twitchdropsminer.android.runtime
 
-import com.nathan.twitchdropsminer.android.data.local.LogRepository
 import com.nathan.twitchdropsminer.android.data.local.SecureSessionStore
 import com.nathan.twitchdropsminer.android.data.local.SessionRecord
 import com.nathan.twitchdropsminer.android.data.local.SettingsRepository
 import com.nathan.twitchdropsminer.android.data.model.Campaign
-import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
 import com.nathan.twitchdropsminer.android.data.model.Channel
-import com.nathan.twitchdropsminer.android.data.model.DropReward
 import com.nathan.twitchdropsminer.android.data.model.RuntimePhase
 import com.nathan.twitchdropsminer.android.data.model.StoredTwitchSession
 import com.nathan.twitchdropsminer.android.data.model.BrowserSessionContext
 import com.nathan.twitchdropsminer.android.data.model.capabilities
-import com.nathan.twitchdropsminer.android.data.network.NetworkStatusProvider
 import com.nathan.twitchdropsminer.android.data.twitch.CurrentDropProgress
 import com.nathan.twitchdropsminer.android.data.twitch.CampaignInventory
 import com.nathan.twitchdropsminer.android.data.twitch.DeviceAuthorization
 import com.nathan.twitchdropsminer.android.data.twitch.DeviceAuthorizationException
-import com.nathan.twitchdropsminer.android.data.twitch.DeviceTokenPollResult
 import com.nathan.twitchdropsminer.android.data.twitch.DropClaimResult
 import com.nathan.twitchdropsminer.android.data.twitch.DropClaimOutcome
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApi
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApiException
 import com.nathan.twitchdropsminer.android.data.twitch.ValidatedToken
-import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
 import java.util.Base64
@@ -39,20 +33,17 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.junit.jupiter.api.io.TempDir
 
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchApiClient
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.OkHttpClient
-class ReliabilityRegressionTest {
-    @TempDir lateinit var directory: Path
+
+class ReliabilityRegressionTest : RuntimeFixture() {
 
     @Test fun claimPostCountOnRetryableResponse() = runBlocking {
         MockWebServer().use { server ->
@@ -161,26 +152,44 @@ class ReliabilityRegressionTest {
         sessionStore().saveTwitchSession(old)
         val uses = AtomicInteger()
         val online = AtomicBoolean(false)
+        val requested = CompletableDeferred<Unit>()
+        val response = CompletableDeferred<Unit>()
         val api = object : TwitchApi by ReviewFixtureApi() {
             override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(emptyList())
             override suspend fun refreshTvSession(session: StoredTwitchSession): StoredTwitchSession {
-                if (session.refreshToken==old.refreshToken) uses.incrementAndGet()
+                if (session.refreshToken == old.refreshToken) uses.incrementAndGet()
+                requested.complete(Unit)
+                response.await()
                 return session.copy(accessToken="synthetic-two", refreshToken="synthetic-replacement",tokenExpiresAt=Instant.now().plusSeconds(10000))
             }
-            override suspend fun validateDropsAccess(session: StoredTwitchSession) { if (!online.get()) throw java.io.IOException("offline") }
+            override suspend fun validateDropsAccess(session: StoredTwitchSession): ValidatedToken {
+                if (!online.get()) throw java.io.IOException("offline")
+                return validateSession(session)
+            }
         }
         repeat(2) {
             val runtime = runtime(sessionStore(),api)
             try {
                 runtime.bootstrap()
                 if (!online.get()) {
-                    withTimeout(4000) { runtime.snapshot.first { it.account.statusText.contains("TV renewal validation pending") } }
+                    withTimeout(4000) { requested.await() }
+                    assertFalse(runtime.snapshot.value.health.restartCapable)
+                    assertNull(sessionStore().readRecord()?.candidate)
+                    response.complete(Unit)
+                    val saved = withTimeout(4000) { runtime.snapshot.first { it.account.statusText.contains("TV renewal validation pending") } }
+                    assertTrue(saved.health.restartCapable)
                     assertEquals(old, sessionStore().twitchSession())
                     assertEquals("synthetic-two", sessionStore().readRecord()?.candidate?.accessToken)
                     online.set(true)
                 } else {
-                    withTimeout(4000) { while (sessionStore().twitchSession()?.accessToken != "synthetic-two") delay(10) }
-                    assertNull(sessionStore().readRecord()?.candidate)
+                    // Observe the runtime's commit signal before cold-reading through another store.
+                    // Racing an independent reader against an atomic rename can prevent it on Windows.
+                    withTimeout(4000) { runtime.snapshot.first { it.health.renewedAt != null } }
+                    val saved = requireNotNull(sessionStore().readRecord())
+                    assertEquals("synthetic-two", saved.accepted.accessToken)
+                    assertEquals("synthetic-replacement", saved.accepted.refreshToken)
+                    assertFalse(saved.rotating)
+                    assertNull(saved.candidate)
                 }
             } finally { runtime.stopMiningAndJoin(shutdown=true) }
         }
@@ -271,13 +280,6 @@ class ReliabilityRegressionTest {
         }
         assertEquals(before, settings.settings.value)
         assertEquals(before, SettingsRepository(directory).settings.value)
-    }
-
-    private fun readyCampaign(): Campaign {
-        val base = watchCampaign("game","Game")
-        val d = base.drops.single().copy(currentMinutes=60,canClaim=true,claimId="instance",claimEvidenceKnown=true,
-            rewards=listOf(DropReward("Skin","DIRECT_ENTITLEMENT")))
-        return base.copy(drops=listOf(d))
     }
 
     @Test fun renewalKeepsLinkDeferral() = runBlocking {
@@ -570,115 +572,4 @@ class ReliabilityRegressionTest {
         assertEquals(short.capturedAt.plusSeconds(60), short.renewAt())
     }
 
-    private fun retainedContext(renewed: Boolean = false): BrowserSessionContext = BrowserSessionContext.parse(
-        kotlinx.serialization.json.JsonObject(renewableContext(renewed).toJson() - "sdk_cookie" +
-            ("browser_lease" to kotlinx.serialization.json.JsonPrimitive("12345678-1234-1234-1234-123456789abc"))))
-    private fun renewableContext(renewed: Boolean = false): BrowserSessionContext {
-        val time = Instant.now().epochSecond
-        return BrowserSessionContext.parse(kotlinx.serialization.json.Json.parseToJsonElement("""{
-          "version":1,"captured_at":${if (renewed) time else time-3600},"expires_at":${if (renewed) time+3600 else time-1},
-          "user_agent":"Chrome/Test","headers":{"client-id":"kimne78kx3ncx6brgo4mv6wki5h1ko",
-          "authorization":"OAuth test-token","client-integrity":"${if (renewed) "new-proof" else "old-proof"}","x-device-id":"device"},
-          "sdk_cookie":{"value":"${if (renewed) "rotated-sdk" else "initial-sdk"}","expires_at":${if (renewed) time+86400 else time+3600}}}
-        """) as kotlinx.serialization.json.JsonObject)
-    }
-    private fun runtime(
-        store: SecureSessionStore,
-        api: TwitchApi,
-        settings: SettingsRepository = SettingsRepository(directory),
-        claimFailureCooldown: Duration = DefaultClaimFailureCooldown,
-        higherPriorityCheckInterval: Duration = Duration.ofMinutes(2),
-        channelStatusCheckInterval: Duration = Duration.ofMinutes(3),
-        clock: () -> Instant = Instant::now,
-        browserRenewal: (suspend (BrowserSessionContext, String) -> BrowserSessionContext)? = null,
-        browserLeaseRevoke: (suspend (String) -> Unit)? = null,
-        tvAuthenticationApi: TwitchApi? = null,
-    ) = LocalMinerRuntime(
-        settingsRepository = settings,
-        secureSessionStore = store,
-        logRepository = LogRepository(directory),
-        twitchApiClient = api,
-        networkStatusProvider = ReviewOnline,
-        claimFailureCooldown = claimFailureCooldown,
-        higherPriorityCheckInterval = higherPriorityCheckInterval,
-        channelStatusCheckInterval = channelStatusCheckInterval,
-        clock = clock,
-        browserRenewal = browserRenewal,
-        browserRenewalMinimumDelay = Duration.ofMillis(10),
-        browserLeaseRevoke = browserLeaseRevoke,
-        tvAuthenticationApi = tvAuthenticationApi,
-    )
-
-    private fun sessionStore(): SecureSessionStore {
-        val key = Base64.getEncoder().encodeToString(ByteArray(32) { index -> index.toByte() })
-        return SecureSessionStore(directory, key)
-    }
-
-    private fun storedSession() = StoredTwitchSession(
-        accessToken = "test-token",
-        userId = "12345",
-        deviceId = "device-1",
-        savedAt = Instant.parse("2026-08-12T00:00:00Z"),
-    )
-
-    private fun watchCampaign(id: String, gameName: String) = Campaign(
-        id = id,
-        name = id,
-        gameName = gameName,
-        linked = true,
-        active = true,
-        drops = listOf(
-            CampaignDrop(
-                id = "$id-drop",
-                name = "$id drop",
-                currentMinutes = 0,
-                requiredMinutes = 60,
-                progress = 0f,
-                isClaimed = false,
-                canClaim = false,
-                rewards = emptyList(),
-            ),
-        ),
-        totalDrops = 1,
-    )
-
-    private fun testChannel(
-        id: Long,
-        login: String,
-        broadcastId: String,
-        viewers: Int,
-    ) = Channel(
-        id = id,
-        name = login,
-        login = login,
-        game = "Status Game",
-        viewers = viewers,
-        online = true,
-        dropsEnabled = true,
-        broadcastId = broadcastId,
-        gameId = "game-id",
-        title = "Live stream",
-    )
-}
-private object ReviewOnline : NetworkStatusProvider {
-    override val isOnline: StateFlow<Boolean> = MutableStateFlow(true)
-}
-private class ReviewFixtureApi : TwitchApi {
-    override suspend fun requestDeviceCode(deviceId: String): DeviceAuthorization = unused()
-    override suspend fun pollDeviceToken(deviceCode: String, deviceId: String): DeviceTokenPollResult = unused()
-    override suspend fun validateAccessToken(accessToken: String): ValidatedToken =
-        ValidatedToken("stale-user", "client")
-
-    override suspend fun validateSession(session: StoredTwitchSession) =
-        ValidatedToken(session.userId, session.capabilities.oauthClientId)
-
-    override suspend fun fetchCampaigns(session: StoredTwitchSession): List<Campaign> = unused()
-    override suspend fun fetchEligibleChannels(session: StoredTwitchSession, campaign: Campaign, limit: Int, followedChannels: List<Channel>): List<Channel> = unused()
-    override suspend fun fetchChannel(session: StoredTwitchSession, login: String, expectedGame: String?): Channel = unused()
-    override suspend fun sendWatchMinute(session: StoredTwitchSession, channel: Channel): Boolean = unused()
-    override suspend fun currentDrop(session: StoredTwitchSession, channelId: Long): CurrentDropProgress? = unused()
-    override suspend fun claimDrop(session: StoredTwitchSession, dropInstanceId: String): DropClaimResult = unused()
-    override fun newDeviceId(): String = "new-device"
-
-    private fun <T> unused(): T = error("Unexpected Twitch API call")
 }

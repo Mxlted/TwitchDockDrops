@@ -116,8 +116,13 @@ has been verified and saved. Twitch can still require a new sign-in.
 OAuth is checked at startup and at least hourly while Twitch is available, including when stopped.
 **Check session** requests a shared, rate-limited validation. Browser proof renews separately,
 before its hard cutoff or after a confirmed early integrity rejection. Unknown expiry means Twitch
-did not supply a reliable deadline. TV rotation now checkpoints a pending exchange and any returned
-pair in encrypted storage. If a reply was lost, request a new code. See the
+did not supply a reliable deadline. If Twitch reports a different account or client, the server
+preserves your encrypted login and pauses account work until a matching check or verified sign-in.
+An outage during that pause keeps it in effect.
+
+TV renewal uses the earlier known expiry from exchange and validation. An interrupted verification
+can continue after restart if the new pair reached encrypted storage. When an exchange has no
+saved reply, **Can renew** is unavailable. Request a new code to avoid reusing the grant. See the
 [upgrade and recovery guide](OPERATIONS.md#server-copy-folder) before updating.
 See [browser login](./OPERATIONS.md#browser-login) for setup and troubleshooting.
 To receive claim alerts, open **Settings → Discord notifications → Add webhook**. Save the channel's

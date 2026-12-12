@@ -39,24 +39,34 @@ internal suspend fun waitUntil(deadline: Instant, clock: () -> Instant, wake: Ch
 
 /** One owner per accepted session. Startup, watch admission, rejection and browser preflight share the lock. */
 internal class SessionValidation(
-    private val session: StoredTwitchSession,
+    val session: StoredTwitchSession,
     private val api: TwitchApi,
     private val clock: () -> Instant,
     verified: Boolean,
     private val report: (ValidatedToken?, Instant, Instant) -> Unit,
     private val invalid: suspend () -> Unit,
+    private val ownershipChanged: suspend (Boolean) -> Unit = {},
+    verifiedAt: Instant = clock(),
 ) {
     private val mutex = Mutex()
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private var identity = if (verified) ValidatedToken(session.userId, session.capabilities.oauthClientId,
+    @Volatile private var identity = if (verified) ValidatedToken(session.userId, session.capabilities.oauthClientId,
         session.username, session.tokenExpiresAt) else null
-    private var lastAttempt = if (verified) clock() else Instant.MIN
+    private var lastAttempt = if (verified) verifiedAt else Instant.MIN
     @Volatile private var next = if (verified) due(lastAttempt, session.tokenExpiresAt) else Instant.MIN
     val nextDeadline: Instant get() = next
     private var failures = 0
     private var rejectionAt = Instant.MIN
-    private var rejected = false
+    @Volatile private var rejected = false
+    @Volatile var mismatched = false
+        private set
+    val blocked: Boolean get() = rejected || mismatched
+    val usable: Boolean get() = !blocked && identity != null
     private var lastManual = Instant.MIN
+
+    private fun mismatch(retry: Long? = null) = TwitchApiException(TwitchApiErrorType.UnexpectedResponse,
+        "Twitch account or client does not match the saved login. Account work is paused.",
+        retryAfterSeconds = retry, identityMismatch = true)
 
     private fun due(time: Instant, expiry: Instant?): Instant =
         minOf(time.plusSeconds(3600), expiry?.takeIf { it > time }?.coerceAtLeast(time.plusSeconds(30)) ?: Instant.MAX)
@@ -66,6 +76,32 @@ internal class SessionValidation(
         if (now >= lastManual && now < lastManual.plusSeconds(60)) return false
         lastManual = now
         return wake.trySend(Unit).isSuccess
+    }
+
+    suspend fun rejectOwnership() = mutex.withLock {
+        if (mismatched || rejected) return@withLock
+        mismatched = true
+        identity = null
+        lastAttempt = clock()
+        next = lastAttempt.plus(RuntimeRetryBackoff.delayFor(++failures))
+        report(null, lastAttempt, next)
+        ownershipChanged(false)
+    }
+
+    /** Wait out initial uncertainty or a mismatch before spending a TV refresh grant.
+     * A proven 401 on the old access token is itself a reason to rotate. */
+    suspend fun awaitRotationPermission() {
+        while (!rejected && !usable) {
+            try { check() }
+            catch (error: CancellationException) { throw error }
+            catch (_: Exception) {
+                if (!rejected) waitUntil(next, clock)
+            }
+        }
+    }
+
+    fun retryIfDue() {
+        if (clock() >= next) wake.trySend(Unit)
     }
 
     suspend fun monitor() {
@@ -85,6 +121,7 @@ internal class SessionValidation(
             val time = clock()
             if (rejected) throw TwitchApiException(TwitchApiErrorType.InvalidToken, "Twitch session expired.")
             if (time >= lastAttempt && time < next) {
+                if (mismatched) throw mismatch(Duration.between(time, next).seconds + 1)
                 if (failures > 0) throw TwitchApiException(TwitchApiErrorType.Network, "OAuth validation is waiting to retry.",
                     retryAfterSeconds = Duration.between(time, next).seconds + 1)
                 val needed = when {
@@ -99,12 +136,15 @@ internal class SessionValidation(
                 val result = withTimeoutOrNull(15_000) { api.validateSession(session) }
                     ?: throw TwitchApiException(TwitchApiErrorType.Network, "OAuth validation timed out.")
                 currentCoroutineContext().ensureActive()
-                require(result.userId == session.userId)
+                if (result.userId != session.userId || result.clientId != session.capabilities.oauthClientId) throw mismatch()
+                val recovered = failures > 0 && !usable
                 identity = result
+                mismatched = false
                 failures = 0
                 lastAttempt = clock()
-                next = due(lastAttempt, result.expiresAt)
+                next = due(lastAttempt, listOfNotNull(session.tokenExpiresAt?.takeIf { it > lastAttempt }, result.expiresAt).minOrNull())
                 report(result, lastAttempt, next)
+                if (recovered) ownershipChanged(true)
                 result
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
@@ -113,11 +153,18 @@ internal class SessionValidation(
                     rejected = true
                     invalid()
                 } else {
+                    val lost = !mismatched && (error as? TwitchApiException)?.identityMismatch == true
+                    if (lost) {
+                        mismatched = true
+                        identity = null
+                    }
                     lastAttempt = clock()
                     val backoff = RuntimeRetryBackoff.delayFor(++failures)
                     val limit = Duration.ofSeconds((error as? TwitchApiException)?.retryAfterSeconds ?: 0)
                     next = lastAttempt.plus(maxOf(backoff, limit))
                     report(null, lastAttempt, next)
+                    if (lost) ownershipChanged(false)
+                    if (mismatched) throw mismatch(Duration.between(lastAttempt, next).seconds)
                 }
                 throw error
             }

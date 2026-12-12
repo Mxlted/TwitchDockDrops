@@ -24,6 +24,16 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 class StateJsonTest {
+    @Test fun `TV verification has its own deadline and no activation secret`() {
+        val account = LoginSession(LoginState.Verifying, method = "android_tv", verificationExpiresAt = Instant.EPOCH,
+            deviceCode = "never-export")
+        val encoded = StateJson().encode(RuntimeSnapshot(account = account), AppSettings(), emptyList())
+        val view = Json.parseToJsonElement(encoded).jsonObject.getValue("snapshot").jsonObject.getValue("account").jsonObject
+        assertEquals(Instant.EPOCH.toString(), view.getValue("verificationExpiresAt").jsonPrimitive.content)
+        assertEquals("null", view.getValue("expiresAt").toString())
+        assertFalse("never-export" in encoded)
+    }
+
     @Test fun `Discord webhook settings serialize only configuration and delivery status`() {
         val status = DiscordStatus(true, DiscordDelivery.TEST_SENT)
         val encoded = StateJson().encode(RuntimeSnapshot(), AppSettings(), emptyList(), status)

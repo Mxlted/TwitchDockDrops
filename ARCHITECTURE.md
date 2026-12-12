@@ -130,6 +130,12 @@ session envelope, and old sessions load without migration. Discarded CDP respons
 `Network.getResponseBody`) are skipped while waiting for complete evidence. Unrelated unauthenticated
 GraphQL bodies are not read. Other command errors retain only the method and numeric code.
 
+Clock-skew retries and immediate Start or Refresh use one restore path. It binds the saved
+account, shared validation monitor and renewal job before account work. A known account or
+client mismatch blocks work and invalidates outstanding results. Backoff and offline responses
+preserve that block until matching validation or verified replacement. Only authoritative OAuth
+validation HTTP 401 proves invalidity.
+
 ### Optional dashboard browser
 
 `DashboardLogin` owns authentication transport only. Starting login requests a serialized runtime
@@ -138,7 +144,12 @@ the public state. A coroutine serializes companion startup, status/context trans
 For TV device approval, the companion opens Twitch's fixed activation page in a temporary Firefox ESR
 profile. Puppeteer Core 25.19.0 controls the viewport. A local Firefox startup failure selects
 Chromium for that attempt. The runtime polls the existing device grant and verifies the account.
-Closing its viewer leaves a pending code available for approval on another device.
+Closing its viewer leaves a pending code available for approval on another device. The worker's
+eight-minute approval window starts before launch. The bridge checks the worker ID and runtime
+generation, then projects `remainingSeconds` for that window and `codeExpiresAt` for the current
+code. After exchange, `capturing` shows only the runtime's `verificationExpiresAt`. Verification
+ends at the earlier of two minutes or the earliest known token expiry. Replacement invalidates the
+old view and its timeout. The dashboard and viewer never use a code deadline as an OAuth lifetime.
 
 For web login, the worker opens a headed Chromium browser under Xvfb. The UI relays JPEG frames and a bounded set of
 click, text, scroll, and key commands. Capture starts before the login page so proof issued during
@@ -190,6 +201,11 @@ expiry. Issuance builds a separate allowlist: Authorization, Client-Id, Client-S
 Client-Version, canonical X-Device-Id, and a new random 32-character Client-Request-Id for every
 request. SDK renewal retains the original GraphQL headers with only the proof replaced;
 request IDs are never saved. No direct HTTP-only proof refresh is used.
+
+Recovery validation and a correlated issuance response can return a private `rate_limited`
+category with `retryAfterSeconds`. Numeric or HTTP-date hints become a bounded integer delay
+(1–604800 seconds, 15 if invalid or absent). The server validates the operation ID and waits for
+the longer of its exponential backoff and that delay. Cancellation interrupts the wait.
 
 Before issuance, the runtime validates the saved OAuth client/account with a 15-second deadline.
 The private request carries the expected account ID. For an expired or nearly expired SDK cookie,
@@ -341,6 +357,10 @@ permit it. If Twitch reports a drop absent from the current inventory, the same 
 watch and refreshes inventory immediately. Persistent unknown reports are limited to one automatic
 refresh every five minutes, avoiding both the normal 15-minute minimum wait and a rapid refresh loop.
 
+The runtime keeps consecutive rejected watches and transient backoff with the current account,
+campaign, drop, channel, broadcast and linkage. Inventory reloads and event hints preserve that
+identity. An accepted heartbeat clears the failures. A new watch starts with a fresh count.
+
 ### Account channel restrictions
 
 Browser sessions check the authenticated `ChannelBanStatus` query during directory/allowlist discovery
@@ -387,7 +407,8 @@ integrated session uses `browser`, since its persisted credential type is the sa
 `snapshot.sessionHealth` exposes `renewalMode` (`docker_sdk`, `docker_retained`, `desktop_helper`,
 `tv_refresh`, `manual` or `none`), `restartCapable`, `renewing`, `validationIssue` and nullable timestamps
 `validatedAt`, `renewedAt`, `nextValidationAt`, `nextRenewalAt`, `oauthExpiresAt` and `proofExpiresAt`.
-`account.expiresAt` concerns interactive admission only. `snapshot.miningRequested` remains
+`account.expiresAt` concerns interactive admission only. `account.verificationExpiresAt` is a nullable
+ISO instant for final TV verification. `snapshot.miningRequested` remains
 available when no job is running. `POST /api/auth/check` takes `{}`, shares scheduled validation,
 and rejects repeated requests inside a minute with HTTP 429. `POST /api/auth/cancel` accepts only
 `{attempt}` matching the current integer `snapshot.loginAttempt`. A stale generation is a no-op.
@@ -472,13 +493,19 @@ confirmed watch minutes only when `progressKnown` is true.
 `pendingPrerequisite`. Filtered-out rewards do not consume watch time. Shared prerequisites count
 once. Unknown progress leaves estimates null. Optional `deadlineAware` orders feasible candidates by
 smallest spare time inside each existing priority group, followed by unknown and negative budgets.
-It leaves user priorities and Auto Mode groups intact. The old comparator remains the default.
+It leaves user priorities and Auto Mode groups intact. Default ordering and the queue reason
+use fresh eligible claims and known partial progress. Display-only rows cannot affect either.
+The estimator selects available work in earning order, preferring known progress, and advances
+to a future start only when no unlocked work is ready. It assumes immediate successful claims
+for costing. Mining still waits for actual prerequisite confirmation.
 State uses one timestamp for selection, effective start/end flags and active totals. SSE also projects
 the next campaign/drop boundary and minute changes in active estimates without upstream queries.
 A fresh event invalidates old fallback requests, including late failures. Stale EventSource instances
 cannot update the view.
 
-For large participant lists an unsuccessful search advances a bounded account/campaign cursor
+The runtime removes channel cooldowns and known restrictions before paging an allowlist. Exhausting
+the list cannot open a directory search. A caller filtering after lookup advances past the inspected
+page even on a live match. For large participant lists an unsuccessful search advances a bounded account/campaign cursor
 (500 entries, at most 100 distinct participants per pass). Eligibility checks and follow preferences
 apply to the current slice. A GraphQL 429 pauses new calls across concurrent lookups. A single watch
 checkpoint preserves confirmed observations and configuration recovery across refreshes for the
@@ -550,7 +577,11 @@ the destination changes. Only a definite 429 is retried twice, honoring a bounde
 JSON `retry_after` from [Discord’s rate-limit response](https://docs.discord.com/developers/topics/rate-limits/). An ambiguous response is never replayed. The application never downloads reward
 artwork for notifications. Optional `operationalAlerts` samples runtime state every 15 seconds.
 Manual login required, 30 minutes without a usable requested watch and their recoveries produce
-fixed messages. Incident state and one-hour per-event cooldowns are local to the running process.
+fixed messages. A watch recovers only while authenticated and active, with usable proof and a
+`confirmed` observation on the current channel. Switching channels or broadcasts invalidates old
+confirmation. Another channel, absent, malformed, reconciling or unchecked progress leaves the
+incident open. A known ownership mismatch pauses incident notifications and clears the idle timer.
+Incident state and one-hour per-event cooldowns are local to the running process.
 
 The dashboard uses same-origin JSON POSTs under `/api/notifications/discord/`. `save` accepts a
 single `url` and acknowledges the encrypted write. `remove` and `test` accept an empty object.
@@ -711,7 +742,10 @@ uses a single-use refresh token. The AES-GCM `session.enc` envelope retains the 
 and cannot be used for mining. Restore resumes verification without another exchange. A marker
 without a candidate requires reconnecting even if a crash occurred before the send. This closes
 the replay window at the cost of conservative recovery. Validated atomic replacement clears pending
-state and records `renewedAt`. Reset deletes it. A new rotation waits at least 30 seconds after a
+state and records `renewedAt`. The accepted encrypted `tokenExpiresAt` uses the earlier credible
+exchange or validation expiry. Validation, health and the renewal scheduler share that bound
+through restart. A pending exchange without a durable candidate reports `restartCapable=false`.
+Reset deletes the saved session. A new rotation waits at least 30 seconds after a
 successful renewal to guard against a tight loop with very short advertised lifetimes. An
 expired TV access token preserves its encrypted refresh credential for renewal.
 
@@ -734,7 +768,9 @@ The Twitch claim mutation uses a one-shot request body to prevent
 intent. History failure preserves the file and sets `snapshot.claimIssue`. Reconciliation is retried
 on inventory loads, with a one-minute refresh target during active mining while paused. Independent
 watching remains available. Each committed history write updates `snapshot.claimRevision`. The open
-history view reloads on account, issue or revision changes and rejects old-account responses.
+history view tracks requested and successfully loaded account, revision and issue separately.
+A failed read retries after 2, 10 and 30 seconds while connected and visible, or on reconnect.
+A new request supersedes older responses. A successful unchanged revision needs no new GET.
 
 `GET /api/claims` returns only `{userId,records:[{campaignId,dropId,campaign,reward,game,state,recordedAt}]}`
 for the authenticated snapshot account. Loading failures return a stable 503 `error`. No claim
@@ -768,11 +804,16 @@ whose benefits are all `BADGE` or `EMOTE` can still be claimed. Missing benefits
 rewards require linking when the account is known to be unlinked. A link URL alone supplies no claim
 restriction. Later inventory can report a confirmed link and release the deferral. An intervening
 inventory with missing link evidence retains the earlier restriction across same-account renewals.
-`ACCOUNT_NOT_CONNECTED` waits for a fresh linked opportunity for that drop. Terminal ineligibility
+`ACCOUNT_NOT_CONNECTED` waits for a confirmed claim or a fresh linked opportunity for that drop.
+TV requires the link, claim evidence and a valid instance ID in the same reading. Terminal ineligibility
 remains suppressed. Changing accounts or resetting clears in-memory link and attempt evidence.
 Required account collections must be arrays. Malformed or omitted records can retain bounded
 display-only data flagged `stale` on the campaign or drop. Stale rows cannot authorize prerequisites,
 claim reconciliation, generated IDs or selection. Valid empty collections remain authoritative.
+Before joins, inventory, campaign list and detail paths are mapped to campaign and reward IDs.
+Conflicting copies, malformed required status or identity data, failed fields and their dependents
+are withheld from decisions. Independent rewards can still proceed. Errors with no usable scope
+withhold the affected collection. Only fresh data reaches history reconciliation.
 
 The dependency evaluator detects missing IDs, duplicate IDs, cycles/excessive depth, impossible
 windows, expired unearned prerequisites, and non-watch rewards. Shared prerequisites remain useful
@@ -839,7 +880,8 @@ receive sparse keepalives. Event clients are capped, and excess tabs receive HTT
 polling fallback rather than creating unbounded virtual threads. The browser uses periodic state polling only when the event stream is
 unavailable. State updates replace the current view only when its rendered markup changes, and the
 page entrance animation is reserved for initial load and explicit navigation so updates do not
-discard focus. Active drop and channel links are emitted only for validated HTTPS `twitch.tv`
+discard focus. Settings patches health-only updates in place, defers wider replacements during
+range input and restores keyboard drafts, focus, selection and scroll. Active drop and channel links are emitted only for validated HTTPS `twitch.tv`
 destinations; channel links use the serialized canonical login while visible labels retain Twitch's
 display name. Campaign names in the campaign list, active watch card, and Up next reuse the serialized
 `campaignUrl` with the same HTTPS Twitch validation, a subtle external-link indicator, and a new tab.

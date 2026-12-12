@@ -193,7 +193,16 @@ sessions still require the helper on a running computer.
   Startup and hourly token checks continue when mining is stopped. A failed check retains the
   account during outages. **Check session** is limited to one request per minute. It can reuse a
   recent result and respects backoff. If the clock warning appears, synchronize the Docker host
-  and allow 30 seconds for a retry. Keep the original encrypted file and key in place.
+  and allow 30 seconds for a retry, or use **Start** or **Refresh** after correcting the clock.
+  Keep the original encrypted file and key in place. A reported account or client mismatch
+  suspends account work even through an outage. Wait for a matching validation or reconnect the
+  intended account. A later **Stop** stays in effect when access returns.
+- A TV approval window in Docker lasts at most eight minutes. The Twitch code has its own expiry.
+  If the browser closes first, use a still-valid code on another device. After approval, verification
+  has up to two minutes, limited by the token lifetime. An interrupted exchange without a saved
+  candidate requires a new code. Repeated restarts cannot recover a spent grant.
+- A browser throttle may postpone the next renewal beyond the ordinary backoff. Leave both
+  services running. The retry time comes from a bounded delay and can be up to seven days.
 - **Retry restart-capable renewal** is off by default. For a retained browser it permits an
   independent attempt at renewal time after the first 30 minutes, with more than six minutes of
   proof left. It tries at most three times per retained login, at least six hours apart. If no
@@ -202,7 +211,11 @@ sessions still require the helper on a running computer.
 - **Deadline-aware order** is opt-in. It uses the least spare time among eligible rewards in
   each existing priority group. Estimates assume continuous viewing and prompt prerequisite
   claims. Unknown progress stays unknown. Large participant lists rotate after an unsuccessful
-  search. A last-known inventory row cannot enable a watch or a claim.
+  search, including when early matches are on cooldown. A last-known inventory row cannot enable
+  a watch or a claim. An interrupted-mining alert clears on confirmed progress for the current
+  watch. Another channel's progress leaves the incident open.
+- If history fails to load, the open page retries after 2, 10 and 30 seconds and on reconnect.
+  **Refresh history** also retries the local read. It never resubmits a reward claim.
 - If **Claims paused** appears, preserve the matching `claims-<user-id>.json`. Correct volume
   permissions or recover the most recent intact file with the app stopped. Avoid deleting pending
   records. Active mining retries reconciliation on inventory refresh, normally within a minute

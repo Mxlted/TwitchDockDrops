@@ -33,6 +33,14 @@ class BrowserRenewalClient(private val port: Int = 8091) : AutoCloseable {
                     currentCoroutineContext().ensureActive()
                     val response = request("status")
                     check(response["id"]?.jsonPrimitive?.content == id) { "Browser renewal was replaced." }
+                    if (response["error"]?.jsonPrimitive?.content == "rate_limited") {
+                        val wait = (response["retryAfterSeconds"] as? JsonPrimitive)?.takeUnless { it.isString }
+                            ?.longOrNull?.takeIf { it > 0 }?.coerceAtMost(604800L) ?: 15L
+                        throw TwitchApiException(TwitchApiErrorType.Http, "Browser renewal throttled.",
+                            httpStatus = 429, retryAfterSeconds = wait)
+                    }
+                    if (response["error"]?.jsonPrimitive?.content == "identity_mismatch") throw TwitchApiException(
+                        TwitchApiErrorType.UnexpectedResponse, "Browser account mismatch.", identityMismatch = true)
                     if (response["error"]?.jsonPrimitive?.content == "oauth_invalid") throw TwitchApiException(
                         TwitchApiErrorType.InvalidToken, "Twitch session expired. Reconnect Twitch.")
                     if (response["error"]?.jsonPrimitive?.content == "browser_missing") throw BrowserLeaseUnavailableException()

@@ -390,6 +390,23 @@ class PublicCatalogTest {
         assertFailsWith<IllegalArgumentException> { PublicCatalogClient("https://example.com/catalog") }
     }
 
+    @Test fun `scoped TV errors stay with the reward through the public join`() {
+        val campaign = record(minutes = 60)
+        val original = campaign.getValue("timeBasedDrops").jsonArray.single().jsonObject
+        val extra = JsonObject(original + ("id" to JsonPrimitive("verified")))
+        val both = JsonObject(campaign + ("timeBasedDrops" to JsonArray(listOf(original, extra))))
+        val raw = inventory(both)
+        fun response(path: String) = JsonObject(raw + ("errors" to Json.parseToJsonElement("""[{"path":$path}]""")))
+        val account = parseTvAccountInventory(response(
+            """["currentUser","inventory","dropCampaignsInProgress",0,"timeBasedDrops",0,"preconditionDrops"]"""))
+        val merged = mergeTvSources(account, parsePublicCatalog(feed(both), now))
+        assertTrue(merged.isPartial)
+        val result = merged.campaigns.single()
+        assertTrue(result.drops.single { it.id == "drop" }.stale)
+        assertEquals(listOf("verified"), result.claimableDropsInEarningOrder().map { it.id })
+        assertFailsWith<TwitchApiException> { parseTvAccountInventory(response("""["unknown"]""")) }
+    }
+
     @Test fun `malformed account records never acquire public account state and cannot be mined`() {
         val valid = parseTvAccountInventory(inventory(record(minutes = 60)))
         val known = mergeTvSources(valid, parsePublicCatalog(feed(record()), now)).campaigns.single()

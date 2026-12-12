@@ -39,6 +39,12 @@ without `.env`; the supplied example changes host publication to `0.0.0.0` for e
   only the fixed Twitch activation URL. Its profile is temporary. OAuth tokens come directly from
   Twitch to the JVM. The companion receives neither the private device code nor the issued tokens.
   Viewer input, cancellation, and frames are scoped to the current attempt.
+- A rate-limited renewal returns only a fixed error category and an integer wait of 1–604800 seconds
+  through the private loopback bridge. The JVM checks the request owner and bounds the delay again.
+  Upstream bodies and response headers stay private. The dashboard receives a retry time.
+- Inventory error paths are mapped to the affected identities before merging. Unscoped errors,
+  contradictory ownership and malformed identifiers must never supply evidence for a generated
+  claim ID, a history confirmation or removal of a pending record.
 - API responses never include OAuth access/refresh tokens or encryption keys.
 - Session data is encrypted with AES-256-GCM before it is written to `/data/session.enc`.
 - Replacement login keeps the old encrypted credential until the new session is validated and
@@ -50,7 +56,10 @@ without `.env`; the supplied example changes host publication to `0.0.0.0` for e
   encrypted credential before exposing the expired state, except an experimental TV session retains
   its encrypted refresh credential for same-account renewal. Explicit reset still deletes it.
 - Only HTTP 401 from authoritative token validation expires a session. A validation 403, temporary
-  failure, malformed identity, or client mismatch preserves the encrypted credential. Validation
+  failure, malformed identity, or client mismatch preserves the encrypted credential. A confirmed
+  account or client mismatch also blocks account work. Cached checks and transport failures cannot
+  undo that decision. Matching validation or a verified replacement is required before resuming.
+  Renewal checks the expected account before using a new context for Drops requests. Validation
   checks the matching Android or web client ID and a positive numeric user ID; changing a client ID cannot convert
   a token. A Twitch GraphQL 401/403 or pure HTTP-200 authentication/integrity error first
   re-validates the token and expires the session only when validation confirms it is invalid. A watch
