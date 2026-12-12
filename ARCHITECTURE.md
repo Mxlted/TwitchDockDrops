@@ -2,9 +2,9 @@
 
 ## Goal
 
-Provide the behavior of `TwitchDropsMinerAndroid` as a long-running, restartable Docker service with
-a browser UI, without running an Android emulator or depending on the Android project at build or
-runtime.
+Run Twitch Dock Drops unattended as a restartable Kotlin/JVM service in Docker. The service owns
+the Twitch session, mining decisions and claim history. The web dashboard shows that state and
+accepts commands. Mining continues when the dashboard closes.
 
 ## Runtime shape
 
@@ -329,7 +329,6 @@ instant, only future boundaries are considered, preventing a tight loop on the s
 While a promotion lookup is in flight, its timer is omitted from the active wait: completion wakes
 the loop directly, and heartbeat/status deadlines remain active. Slow lookups cannot spin on an
 overdue promotion timer.
-This is a deliberate root-only enhancement; the optional Android reference is unchanged.
 
 Unlinked attempts use a short speculative validation window, but the first progress increase no longer
 disables supervision. Both linked and confirmed-unlinked work continue through a longer sustained-stall
@@ -367,25 +366,14 @@ Game priorities, fallback ordering, exclusions, prerequisites, progress and clai
 
 ## Root-owned JVM core
 
-The container service owns its platform-neutral miner files under `src/main/kotlin`:
+The service owns both Kotlin trees under `src/main/kotlin/`. The `app/twitchdockdrops/` tree
+contains the host, HTTP API, browser bridge and notifications. The legacy package
+`com/nathan/twitchdropsminer/android/` contains JVM models, persistence, Twitch transport and the
+mining runtime. Its name reflects the project's origins. Experimental Android TV and legacy device
+sessions are Twitch authentication methods implemented here.
 
-- `data/model/AppSettings.kt`
-- `data/model/AutoModePriority.kt`
-- `data/model/BackendModels.kt`
-- `data/model/RuntimeModels.kt`
-- `data/twitch/TwitchApiClient.kt`
-- `runtime/DropClaimRuntime.kt`
-- `runtime/LocalMinerRuntime.kt`
-
-The legacy Kotlin package names are intentionally retained to keep behavior and tests easy to compare
-with the Android reference. Android-only DataStore, encrypted preferences, connectivity, service,
-and Compose UI code are replaced by JVM adapters in the root project.
-
-The Android project is maintained separately and is not part of this repository. `.gitignore` and
-`.dockerignore` defensively exclude an optional local `TwitchDropsMinerAndroid/` checkout, the root
-Gradle build has no path dependency on it, and Docker copies only root build files and `src/`. Parity
-changes must be applied deliberately to each project; root builds must never sync, generate, or write
-Android sources.
+The root build, tests and containers run independently of any other checkout. The Android app is
+maintained separately. Changes to either project carry no requirement to match the other.
 
 ## State and commands
 

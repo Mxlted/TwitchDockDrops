@@ -798,9 +798,8 @@ Remaining live/manual verification:
 - [x] Open Reward Campaigns shows account grant counts per reward group
 - [x] Campaign sorting/paging, collapsible priority editor, and live-update focus preservation are available
 - [x] Full priority lists reject additions without silently displacing saved games
-- [x] Root Gradle JVM application compiles its own platform-neutral miner core
-- [x] Root Git history is initialized; the Android reference remains a separate, untracked repository
-- [x] Future-agent instructions require status/diff checks, focused commits, and Android-tree isolation
+- [x] The root Gradle build compiles the JVM miner and packages the dashboard independently of external checkouts
+- [x] Agent instructions cover status and diff checks, focused commits and isolation of nested repositories
 - [x] JVM settings, encrypted session, log, and network adapters are durable and tested
 - [x] Redacted JSON state API and server-sent event updates are available
 - [x] Login, start/stop, refresh, priority, exclusion, channel, settings, log, and reset controls are wired
@@ -1585,13 +1584,11 @@ including the September auth migration and October 4 helper restoration.
 - Docker/Compose image rebuild: passed with the Gradle test suite in the isolated builder stage;
   `docker compose config` also resolved the default JVM profile and loopback port successfully
 
-## Behavioral reference and isolation
+## Project scope and isolation
 
-The Android runtime remains the behavioral reference, but the root service owns a separate JVM core.
-Docker and root Gradle builds do not access `TwitchDropsMinerAndroid/`. Changes to selection order,
-fallback groups, watch intervals, channel failover, unlinked progress probing, or claims must be
-reviewed for parity explicitly; never synchronize or modify the Android tree as a side effect of a
-root build.
+Twitch Dock Drops owns its JVM runtime, web dashboard and Docker browser companion. Use this
+repository's contracts, implementation and tests when changing behavior. Older Android comparisons
+record past work. No external checkout or parity review is required.
 
 ## Known external risks
 
@@ -1623,7 +1620,7 @@ root build.
   campaign.
 - Exposing the port beyond loopback requires an operator-provided authenticated TLS reverse proxy.
 
-## Next candidates after parity
+## Possible future work
 
 - Optional reverse-proxy Compose profile with documented authentication
 - Export/import for non-secret settings

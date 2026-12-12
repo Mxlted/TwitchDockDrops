@@ -209,15 +209,13 @@ or open `/?preview=active` on your instance. Preview controls do not change the 
 - [Security](./SECURITY.md): session storage, browser protections, and safe exposure
 - [Architecture](./ARCHITECTURE.md): runtime, API, scheduling, and Twitch integration details
 - [Project Status](./PROJECT_STATUS.md): completed work, verification history, and known limitations
-- [Android companion project](https://github.com/Mxlted/TwitchDropsMinerAndroid): the separate mobile edition
 
 ## Credits
 
 Twitch Dock Drops is an independent project inspired by the Twitch Drops mining community, including
 [rangermix/TwitchDropsMiner](https://github.com/rangermix/TwitchDropsMiner) and the original
-[DevilXD/TwitchDropsMiner](https://github.com/DevilXD/TwitchDropsMiner). The separate
-[TwitchDropsMinerAndroid](https://github.com/Mxlted/TwitchDropsMinerAndroid) project serves as a
-behavioral reference for this JVM/web edition.
+[DevilXD/TwitchDropsMiner](https://github.com/DevilXD/TwitchDropsMiner). Early versions drew on
+[TwitchDropsMinerAndroid](https://github.com/Mxlted/TwitchDropsMinerAndroid), a separate mobile project.
 
 ## License
 
