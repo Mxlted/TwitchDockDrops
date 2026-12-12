@@ -77,7 +77,6 @@ function viewFromHash() {
 
 function showView(view) {
   ui.view = view;
-  if (view === "history") loadClaimHistory();
   const hash = view === "overview" ? "" : `#${view}`;
   if (window.location.hash !== hash) {
     // Keep the URL in step with the view so refresh, back, and bookmarks land on the same page.
@@ -120,20 +119,53 @@ function stopPolling() {
   ui.pollTimer = null;
 }
 
-async function loadState() {
+function invalidateStateRequest() {
+  const request = ui.stateRequest;
+  ui.stateRequest = null;
+  request?.abort();
+}
+
+function applyState(data) {
+  if (!data?.snapshot) throw new Error("Invalid dashboard response.");
+  const previous = ui.data?.snapshot?.account;
+  const account = data.snapshot.account;
+  if (previous?.userId !== account?.userId || previous?.authenticated !== account?.authenticated) {
+    ui.historyRequest?.abort();
+    ui.historyRequest = null;
+    ui.historyAccount = null;
+    ui.historyRecords = [];
+    ui.historyError = null;
+    ui.historyLoading = false;
+    ui.channelPickerOpen = false;
+    ui.expandedCampaigns.clear();
+    ui.expandedRewards.clear();
+  }
+  ui.data = data;
+  ui.connected = true;
+  render();
+}
+
+async function loadState(replace = false) {
+  if (ui.stateRequest && !replace) return;
+  invalidateStateRequest();
+  const request = ui.stateRequest = new AbortController();
+  const timeout = window.setTimeout(() => request.abort(), 12000);
   try {
-    const response = await fetch("/api/state", { headers: { Accept: "application/json" } });
+    const response = await fetch("/api/state", { headers: { Accept: "application/json" }, cache:"no-store", signal: request.signal });
     if (!response.ok) throw new Error(`Local host returned ${response.status}`);
-    ui.data = await response.json();
-    ui.connected = true;
-    render();
+    const data = await response.json();
+    if (ui.stateRequest === request) applyState(data);
   } catch (error) {
+    if (ui.stateRequest !== request) return;
     ui.connected = false;
     renderConnection();
     if (!ui.data) {
       app.innerHTML = renderUnavailable(error.message);
       app.setAttribute("aria-busy", "false");
     }
+  } finally {
+    window.clearTimeout(timeout);
+    if (ui.stateRequest === request) ui.stateRequest = null;
   }
 }
 
@@ -143,25 +175,33 @@ function connectEvents() {
     return;
   }
   ui.eventSource?.close();
-  ui.eventSource = new EventSource("/api/events");
-  ui.eventSource.addEventListener("state", (event) => {
+  const source = ui.eventSource = new EventSource("/api/events");
+  source.addEventListener("state", (event) => {
+    if (source !== ui.eventSource) return;
     try {
-      ui.data = JSON.parse(event.data);
-      ui.connected = true;
+      const next = JSON.parse(event.data);
+      invalidateStateRequest();
       stopPolling();
-      render();
+      applyState(next);
     } catch {
+      startPolling();
       toast("A state update could not be read.", true);
     }
   });
-  ui.eventSource.onerror = () => {
-    startPolling();
+  source.onerror = () => {
+    if (source === ui.eventSource) startPolling();
   };
 }
 
 function render() {
   if (!ui.data) return;
-  if (ui.view === "history" && ui.data.snapshot.account.authenticated && ui.historyAccount !== ui.data.snapshot.account.userId) { loadClaimHistory(); return; }
+  const snapshot = ui.data.snapshot;
+  if (ui.view === "history" && snapshot.account.authenticated &&
+      (ui.historyAccount !== snapshot.account.userId || ui.historyRevision !== snapshot.claimRevision ||
+       ui.historyIssue !== snapshot.claimIssue)) {
+    loadClaimHistory();
+    return;
+  }
   pageTitle.textContent = titleByView[ui.view];
   campaignCount.textContent = String(ui.data.snapshot.campaigns.length);
   document.querySelectorAll(".primary-nav [data-view], .mobile-nav [data-view]").forEach((button) => {
@@ -191,6 +231,9 @@ function render() {
   const selection = focused && typeof focused.selectionStart === "number"
     ? [focused.selectionStart, focused.selectionEnd] : null;
   const draftValue = focused?.matches("[data-setting-range], [data-priority-game]") ? focused.value : null;
+  const documentScroll = document.scrollingElement?.scrollTop;
+  const oldLog = app.querySelector("#logBody");
+  const logPosition = oldLog && oldLog.scrollHeight - oldLog.scrollTop - oldLog.clientHeight > 8 ? oldLog.scrollTop : null;
   const priorityScroll = app.querySelector(".priority-list")?.scrollTop || 0;
   const oldResults = app.querySelector(".game-results");
   const resultScroll = oldResults?.scrollTop || 0;
@@ -214,18 +257,22 @@ function render() {
   ui.renderedView = ui.view;
   ui.renderedMarkup = markup;
   const logBody = document.querySelector("#logBody");
-  if (logBody) logBody.scrollTop = logBody.scrollHeight;
+  if (logBody) logBody.scrollTop = logPosition ?? logBody.scrollHeight;
+  if (!viewChanged && documentScroll != null) document.scrollingElement.scrollTop = documentScroll;
 }
 
 function renderTopbar() {
   const snapshot = ui.data.snapshot;
   const authenticated = snapshot.account.authenticated;
-  const active = snapshot.miningActive;
+  const active = snapshot.miningActive || snapshot.miningRequested;
   let tone = "is-idle";
   let label = "Not connected";
   if (authenticated && active && snapshot.account.browserRenewal?.proofExpired) {
     tone = "is-waiting";
     label = snapshot.account.reconnectRequired ? "Twitch sign-in needs attention" : "Waiting for browser renewal";
+  } else if (active && !snapshot.miningActive) {
+    tone = "is-waiting";
+    label = authenticated ? "Mining requested" : "Waiting for Twitch";
   } else if (authenticated && active) {
     tone = "is-live";
     label = snapshot.currentChannel ? `Watching @${snapshot.currentChannel.name}` : "Looking for a channel";
@@ -238,7 +285,7 @@ function renderTopbar() {
   minerPill.className = `miner-pill ${tone}`;
   minerPillLabel.textContent = label;
 
-  primaryAction.hidden = !authenticated;
+  primaryAction.hidden = !authenticated && !active;
   primaryAction.dataset.action = active ? "stop" : "start";
   primaryAction.className = `button topbar-primary ${active ? "button-danger is-stop" : "button-primary"}`;
   const actionLabel = active ? "Stop miner" : "Start miner";
@@ -269,7 +316,7 @@ function renderOverview(data) {
   const authenticated = account.authenticated;
   const waitingForCode = account.actionRequired && account.oauthCode;
   const preparingLogin = !account.authenticated && account.state !== "expired" && !account.oauthCode &&
-    (["verifying", "renewing"].includes(account.state) || ["connecting", "authenticating"].includes(String(snapshot.phase || "").toLowerCase()));
+    (snapshot.loginAttempt || ["verifying", "renewing"].includes(account.state) || ["connecting", "authenticating"].includes(String(snapshot.phase || "").toLowerCase()));
   if (!snapshot.miningActive || !snapshot.activeCampaign || !snapshot.activeDrop) {
     ui.channelPickerOpen = false;
     ui.channelPickerLoading = false;
@@ -286,23 +333,27 @@ function renderOverview(data) {
       <div class="page-stack">
         ${snapshot.error ? renderError(snapshot.error) : ""}
         ${hero}
+        ${snapshot.loginAttempt ? `<div class="card-actions"><button class="button button-quiet" type="button" data-action="cancel-login" data-attempt="${attr(snapshot.loginAttempt)}">Cancel sign-in</button>${account.expiresAt && !account.oauthCode ? `<span class="field-hint">Step ends by ${esc(formatTime(account.expiresAt))}</span>` : ""}</div>` : ""}
       </div>`;
   }
 
   const campaigns = snapshot.campaigns;
   const claimable = campaigns.reduce(
-    (total, campaign) => total + campaign.drops.filter((drop) => drop.canClaim && !drop.claimed).length,
+    (total, campaign) => total + (campaign.excluded || campaign.stale ? 0 : campaign.drops.filter((drop) =>
+      drop.canClaim && !drop.claimed && !drop.stale && !drop.awaitingAccountLink && !drop.blockedReason).length),
     0,
   );
   const activeDrop = snapshot.activeDrop;
   return `
     <div class="page-stack">
       ${snapshot.error && snapshot.error !== account.browserRenewal?.message ? renderError(snapshot.error) : ""}
-      ${renderAccountOverview(account)}
+      ${renderAccountOverview(account, true, snapshot.sessionHealth)}
+      ${snapshot.claimIssue ? renderError(snapshot.claimIssue) : ""}
+      ${snapshot.inventoryStatus && !snapshot.inventoryComplete ? '<p class="field-hint" role="status">Inventory incomplete. Older rewards are shown for reference.</p>' : ""}
       <div class="stat-grid">
         ${renderStat("Claimed this session", snapshot.dropsClaimedThisSession, "drops claimed by the miner", "twitch", dropletIcon())}
         ${renderStat("Active campaigns", snapshot.activeCampaignCount, `${campaigns.length} loaded ${snapshot.inventorySource === "twitch_public_catalog" ? "from Twitch + public catalog" : "from Twitch"}`, "sky", bloomIcon())}
-        ${renderStat("Ready to claim", claimable, claimable ? "claiming on the next pass" : "nothing waiting right now", "peach", giftIcon())}
+        ${renderStat("Ready to claim", claimable, snapshot.claimIssue ? "claims paused" : claimable ? "awaiting confirmation" : "nothing waiting right now", "peach", giftIcon())}
         ${renderStat("Current drop", activeDrop ? (activeDrop.progressKnown === false ? "Unknown" : `${percent(activeDrop.progress)}%`) : "—", activeDrop ? progressEstimate(activeDrop, snapshot.progressStatus) : "no drop in progress", "mint", clockIcon())}
       </div>
       <div class="grid-two">
@@ -335,7 +386,7 @@ function renderOverview(data) {
     </div>`;
 }
 
-function renderAccountOverview(account, showSettings = true) {
+function renderAccountOverview(account, showSettings = true, health) {
   if (!account.authenticated) return "";
   const username = typeof account.username === "string" ? account.username.trim() : "";
   const identity = username ? `@${username}` : "Twitch account";
@@ -347,6 +398,7 @@ function renderAccountOverview(account, showSettings = true) {
     <span class="account-avatar" aria-hidden="true">${esc(initials)}</span>
     <div class="account-identity"><p>${ui.preview ? "Preview account" : account.browserRenewal?.proofExpired ? "Saved Twitch account" : "Signed in to Twitch"}</p>
       <h2>${esc(identity)}</h2><p>${esc(details)}</p>${account.capabilities?.renewal === "refresh_token" ? `<p>${esc(account.statusText)}</p>` : ""}
+      ${showSettings && health ? `<p>${esc(renewalLabel(health.renewalMode))}${health.validationIssue ? " · OAuth check pending" : health.renewing ? " · Renewing" : ""}</p>` : ""}
       ${account.browserRenewal?.message ? `<p role="status">${esc(account.browserRenewal.message)}${account.browserRenewal.retryAt ? ` Next attempt at ${esc(formatTime(account.browserRenewal.retryAt))}.` : ""}</p>` : ""}</div>
     ${showSettings ? accountOverviewAction(account) : ""}
   </section>`;
@@ -481,6 +533,9 @@ function renderLoginPreparingHero(account = {}) {
     <p>Complete Twitch verification in the Docker browser, then select Finish sign-in. No desktop helper is needed.</p>
     <div class="hero-actions"><a class="button button-primary" href="/browser-login.html">Open login browser</a><button class="button button-quiet" data-action="connect" type="button">Other login options</button></div>
     </div><aside class="hero-aside"><p>The login page shows browser startup, verification, and any errors. Your session is saved only after the miner verifies Drops access.</p></aside></section>`;
+  if (account.method === "browser" && account.state === "loginrequired" && !account.oauthCode) return `<section class="hero"><div class="hero-copy">
+    <p class="hero-kicker">Desktop helper paired</p><h2>Finish signing in on your desktop.</h2>
+    <p>Close the Twitch browser when you’re signed in. Keep the helper running while it verifies access.</p></div></section>`;
   if (account.method === "browser") return `<section class="hero" aria-busy="true">
     <div class="hero-copy"><p class="hero-kicker">Browser sign-in</p><h2>Verifying your <em>Twitch session.</em></h2>
       <p>The server is checking your account and Drops access. Keep your selected login browser service or helper running.</p>
@@ -592,6 +647,13 @@ function renderEmptyWatch(snapshot) {
     </div>`;
 }
 
+function queueExplanation(estimate) {
+  const minutes = estimate.minutes == null ? "Time unknown" : `${estimate.minutes} min remaining`;
+  const margin = estimate.marginSeconds == null ? "Margin unknown" : estimate.marginSeconds < 0
+    ? "May miss deadline" : `${Math.floor(estimate.marginSeconds / 60)} min to spare`;
+  return [estimate.reason, minutes, margin, estimate.pendingPrerequisite ? "Prerequisite claim needed" : ""].filter(Boolean).join(" · ");
+}
+
 function renderQueue(snapshot, allowedTypes = []) {
   const byId = new Map(snapshot.campaigns.map((campaign) => [campaign.id, campaign]));
   const queue = (snapshot.selectionPreview || []).map((id) => byId.get(id)).filter(Boolean);
@@ -616,6 +678,7 @@ function renderQueue(snapshot, allowedTypes = []) {
             ${drop ? `<span>${esc(campaign.gameName)}${reward?.name && reward.name !== drop.name ? ` · ${esc(drop.name)}` : ""}</span>` : ""}
             ${renderCampaignLink(campaign)}
             ${drop ? `<span>${known ? `${esc(drop.currentMinutes)} of ${esc(drop.requiredMinutes)} min` : `Progress unknown · ${esc(drop.requiredMinutes)} min target`}</span>` : ""}
+            ${campaign.queueEstimate ? `<span class="queue-estimate">${esc(queueExplanation(campaign.queueEstimate))}</span>` : ""}
             ${known ? `<progress class="progress-track" max="${attr(drop.requiredMinutes)}" value="${attr(drop.currentMinutes)}" aria-label="Confirmed watch minutes for ${attr(drop.name)}"></progress>` : ""}
           </div>
           <div class="campaign-tags">
@@ -810,6 +873,7 @@ function renderRewardRow(campaign, showGrantCounts) {
 }
 
 function renderCampaignStatusChip(campaign) {
+  if (campaign.stale) return '<span class="status-chip is-upcoming">Last known</span>';
   const statusClass = campaign.excluded ? "is-excluded" : campaign.active ? "is-live" : campaign.upcoming ? "is-upcoming" : campaign.expired ? "is-ended" : "is-unknown";
   const statusLabel = campaign.excluded ? "Excluded" : campaign.active ? "Active" : campaign.upcoming ? "Upcoming" : campaign.expired ? "Ended" : "Unknown";
   return `<span class="status-chip ${statusClass}">${statusLabel}</span>`;
@@ -870,7 +934,7 @@ function renderDropList(campaign, id) {
   return `
     <ul class="drop-list" id="${attr(id)}">
       ${campaign.drops.map((drop) => {
-        const state = drop.awaitingAccountLink ? ["is-waiting", "Waiting for account link"]
+        const state = drop.stale ? ["is-waiting", "Last known"] : drop.awaitingAccountLink ? ["is-waiting", "Waiting for account link"]
           : drop.progressKnown === false ? ["is-waiting", "Progress unknown"]
           : drop.blockedReason && !drop.claimed ? ["is-waiting", "Blocked"]
           : drop.claimed ? ["is-claimed", "Claimed"]
@@ -896,25 +960,40 @@ function renderDropList(campaign, id) {
 async function loadClaimHistory() {
   const account = ui.data?.snapshot.account;
   if (!account?.authenticated) return;
-  const generation = (ui.historyGeneration || 0) + 1;
-  ui.historyGeneration = generation;
+  ui.historyRequest?.abort();
+  const request = ui.historyRequest = new AbortController();
+  if (ui.historyAccount !== account.userId) ui.historyRecords = [];
   ui.historyAccount = account.userId;
-  ui.historyLoading = true; ui.historyError = null; ui.historyRecords = []; render();
+  ui.historyRevision = ui.data.snapshot.claimRevision;
+  ui.historyIssue = ui.data.snapshot.claimIssue;
+  ui.historyLoading = true;
+  ui.historyError = null;
+  render();
+  const timeout = window.setTimeout(() => request.abort(), 12000);
   try {
-    const response = ui.preview ? null : await fetch("/api/claims", {cache:"no-store"});
+    const response = ui.preview ? null : await fetch("/api/claims", {cache:"no-store", signal:request.signal});
     const body = response ? await response.json() : {records: []};
     if (response && !response.ok) throw new Error(body.error || "History could not be loaded.");
-    if (generation !== ui.historyGeneration || ui.data.snapshot.account.userId !== account.userId) return;
+    if (ui.historyRequest !== request || ui.data.snapshot.account.userId !== account.userId) return;
+    if (!Array.isArray(body.records) || (body.userId && body.userId !== account.userId)) throw new Error("Account changed. Refresh history.");
     ui.historyRecords = body.records;
-  } catch (error) { if (generation === ui.historyGeneration) ui.historyError = error.message; }
-  finally { if (generation === ui.historyGeneration) { ui.historyLoading = false; render(); } }
+  } catch (error) {
+    if (ui.historyRequest === request) ui.historyError = request.signal.aborted ? "History request timed out." : error.message;
+  } finally {
+    window.clearTimeout(timeout);
+    if (ui.historyRequest === request) {
+      ui.historyRequest = null;
+      ui.historyLoading = false;
+      if (ui.view === "history") render();
+    }
+  }
 }
 
 function renderHistory(data) {
   const account = data.snapshot.account;
   const rows = ui.historyAccount === account.userId ? (ui.historyRecords || []) : [];
   return `<section class="soft-card section-card"><div class="section-head"><div><h2>Claim history</h2><p>Saved for this Twitch account. Dates show when confirmation was first recorded. Pending claims await fresh Twitch evidence; they are never blindly replayed.</p></div><button class="button button-quiet" data-action="reload-history" type="button">Refresh history</button></div>
-    ${!account.authenticated ? '<p>Connect Twitch to view claim history.</p>' : ui.historyLoading ? '<p role="status">Loading claim history…</p>' : ui.historyError ? renderError(ui.historyError) : !rows.length ? '<p>No recorded claims yet.</p>' : `<ul class="drop-list">${rows.map(row => `<li class="drop-item"><div class="drop-copy"><strong>${esc(row.reward)}</strong><span>${esc(row.game)} · ${esc(row.campaign)}</span></div><span>${row.state === "confirmed" ? "Confirmed" : "Pending reconciliation"}</span><time datetime="${attr(row.recordedAt)}">${esc(formatDateTime(row.recordedAt))}</time></li>`).join("")}</ul>`}
+    ${!account.authenticated ? '<p>Connect Twitch to view claim history.</p>' : ui.historyLoading && !rows.length ? '<p role="status">Loading claim history…</p>' : ui.historyError ? renderError(ui.historyError) : !rows.length ? '<p>No recorded claims yet.</p>' : `<ul class="drop-list">${rows.map(row => `<li class="drop-item"><div class="drop-copy"><strong>${esc(row.reward)}</strong><span>${esc(row.game)} · ${esc(row.campaign)}</span></div><span>${row.state === "confirmed" ? "Confirmed" : "Pending reconciliation"}</span><time datetime="${attr(row.recordedAt)}">${esc(formatDateTime(row.recordedAt))}</time></li>`).join("")}</ul>`}
   </section>`;
 }
 
@@ -952,16 +1031,70 @@ function renderActivity(data) {
 
 /* Settings ---------------------------------------------------------------- */
 
-function renderDiscordSettings(discord = {}) {
+function renewalLabel(mode) {
+  return ({
+    docker_sdk: "Docker browser · saved renewal cookie",
+    docker_retained: "Retained Docker browser",
+    desktop_helper: "Desktop helper",
+    tv_refresh: "TV refresh token",
+    manual: "Manual sign-in",
+  })[mode] || "Renewal unavailable";
+}
+
+function renderSessionHealth({account, sessionHealth: health, miningRequested, loginAttempt}, settings) {
+  if (!health || (!account.authenticated && !account.reconnectRequired && !loginAttempt && account.state !== "renewing")) return "";
+  const date = value => value ? formatDateTime(value) : "Unknown";
+  const retained = health.renewalMode === "docker_retained";
+  const manual = account.reconnectRequired;
+  const method = ({browser:"Browser", android_tv:"Android TV", device:"Device code"})[account.method] || "Unknown";
+  const retry = account.browserRenewal?.retryAt;
+  const status = loginAttempt ? "Sign-in in progress" : manual ? "Reconnect required"
+    : account.state === "renewing" ? "Renewing TV access"
+    : health.renewing ? "Renewing" : retry || health.validationIssue ? "Waiting to retry"
+    : account.browserRenewal?.proofExpired ? "Proof expired" : health.validatedAt ? "OAuth verified" : "Checking OAuth";
+  const detail = loginAttempt ? "Finish sign-in on Overview. You can cancel there to return to the previous session."
+    : account.browserRenewal?.message || (manual ? account.statusText : retained
+      ? "Keep both services running. Reconnect if either restarts."
+      : health.renewalMode === "desktop_helper" ? "Keep the helper and its browser open to refresh the proof."
+      : health.renewalMode === "docker_sdk" && !health.restartCapable ? "Start the browser service to resume renewal."
+      : "OAuth and browser proof have separate lifetimes. Times are local.");
+  return `<section class="soft-card section-card" aria-labelledby="healthHeading">
+    <div class="section-head"><div><h2 id="healthHeading">Session health</h2>
+      <p role="status">${esc(status)} · ${miningRequested ? "Mining requested" : "Mining stopped"}</p></div>
+      ${account.authenticated && !loginAttempt ? '<button type="button" class="button button-quiet" data-action="check-session">Check session</button>' : ""}
+    </div>
+    <div class="health-grid">
+      <div class="fact-list">
+        ${renderFactRow("Sign-in", method)}
+        ${loginAttempt ? renderFactRow(account.oauthCode ? "Code expires" : "Step deadline", date(account.expiresAt)) : `
+          ${renderFactRow("Last OAuth check", date(health.validatedAt))}
+          ${renderFactRow("Next check", date(health.nextValidationAt))}
+          ${renderFactRow("OAuth expires", date(health.oauthExpiresAt))}`}
+      </div>
+      ${loginAttempt ? "" : `<div class="fact-list">
+        ${renderFactRow("Renewal", renewalLabel(health.renewalMode))}
+        ${renderFactRow("After restart", health.restartCapable ? "Can renew" : "Manual sign-in may be needed")}
+        ${renderFactRow("Last renewal", date(health.renewedAt))}
+        ${renderFactRow(retry ? "Retry" : "Next renewal", health.renewing ? "In progress" : date(retry || health.nextRenewalAt))}
+        ${account.method === "browser" ? renderFactRow("Browser proof expires", date(health.proofExpiresAt)) : ""}
+      </div>`}
+    </div>
+    <p class="field-hint">${esc(detail)}${health.validationIssue && !loginAttempt ? " " + esc(health.validationIssue) : ""}</p>
+    ${retained || settings.upgradeRetainedBrowser ? renderToggle("Retry restart-capable renewal", "Occasionally try a separate browser while the retained session is healthy. Keep the current session until verification and saving succeed.", "upgradeRetainedBrowser", !!settings.upgradeRetainedBrowser) : ""}
+  </section>`;
+}
+
+function renderDiscordSettings(discord = {}, operationalAlerts = false) {
   const messages = {
-    testing:"Sending test message…", test_sent:"Test message delivered.", sent:"Last claim alert delivered.",
-    limited:"Discord rate-limited delivery. New alerts resume after its cooldown.",
+    testing:"Sending test message…", test_sent:"Test message delivered.", sent:"Last notification delivered.",
+    limited:"Discord rate-limited delivery. Delivery waits for the cooldown.",
     busy:"The notification queue is full.", failed:"Delivery failed. Check the webhook and send a test.",
     unreadable:"The saved webhook could not be opened. Restore the encryption key or remove the webhook.",
   };
   return `<section class="soft-card section-card" aria-labelledby="discordHeading">
     <h2 id="discordHeading">Discord notifications</h2>
     <p class="field-hint">${discord.configured ? "Connected. Confirmed Drop claims are sent to your Discord channel." : "Connect a channel webhook to receive confirmed Drop claims."}</p>
+    ${renderToggle("Operational alerts", "Notify this channel when sign-in needs attention, mining is interrupted for 30 minutes, or service recovers.", "operationalAlerts", operationalAlerts)}
     ${messages[discord.delivery] ? `<p role="status">${esc(messages[discord.delivery])}</p>` : ""}
     <div class="card-actions actions-spaced">
       ${discord.delivery !== "unreadable" ? `<button class="button button-quiet" data-action="discord-edit" type="button">${discord.configured ? "Replace webhook" : "Add webhook"}</button>` : ""}
@@ -977,6 +1110,7 @@ function renderSettings(data) {
   return `
     <div class="page-stack">
       ${renderAccountOverview(snapshot.account, false)}
+      ${renderSessionHealth(snapshot, settings)}
       <div class="grid-two">
         <section class="soft-card section-card">
           <div class="section-head"><div><h2>Timing</h2><p>Intervals are normalized by the server before they are saved.</p></div></div>
@@ -985,6 +1119,7 @@ function renderSettings(data) {
             ${renderRange("Inventory refresh", "How often campaigns and Twitch-reported progress are reloaded.", "inventoryRefreshMinutes", settings.inventoryRefreshMinutes, 15, 180, 1, "minutes")}
             ${renderToggle("Fallback to other games", "Use the ordered Auto Mode groups when preferred work is unavailable.", "fallbackToOtherGames", settings.fallbackToOtherGames)}
             ${renderToggle("Prefer channels I follow", "Choose a followed live channel when the available rewards match.", "preferFollowedChannels", settings.preferFollowedChannels === true)}
+            ${renderToggle("Deadline-aware order", "Within each priority, favor rewards with enough watch time and the least time to spare.", "deadlineAware", !!settings.deadlineAware)}
             ${renderToggle("Verbose local logs", "Record additional diagnostics for long-running troubleshooting.", "debugLogging", settings.debugLogging)}
           </div>
         </section>
@@ -1004,7 +1139,7 @@ function renderSettings(data) {
           <div class="card-actions actions-spaced">${snapshot.account.method === "android_tv" ? '<button class="button button-primary" data-action="connect-tv" type="button">Request a new TV code</button>' : ""}<button class="button button-quiet" data-action="connect" type="button">${linkIcon()} ${snapshot.account.method === "android_tv" ? "Use browser login" : authenticated ? "Reconnect Twitch" : "Connect Twitch"}</button></div>
         </section>
       </div>
-      ${renderDiscordSettings(data.server.discord)}
+      ${renderDiscordSettings(data.server.discord, !!settings.operationalAlerts)}
       <section class="soft-card section-card">
         <h2>Reward filters</h2>
         <p class="field-hint">Types are Twitch distribution metadata. Leave all unchecked to allow every type. Required prerequisites remain eligible; name exclusions block their dependent rewards. Open Reward Campaigns are view-only.</p>
@@ -1159,6 +1294,8 @@ async function handleClick(event) {
     if (action === "open-approval" && await command("/api/auth/dashboard/activate")) window.location.assign("/browser-login.html?activation");
     if (action === "connect-helper") { await command("/api/auth/browser/start"); ui.loginOptionsOpen = false; showView("overview"); }
     if (action === "replace-code") await command(ui.data?.snapshot?.account?.method === "android_tv" ? "/api/auth/tv/start" : "/api/auth/replace");
+    if (action === "check-session") await command("/api/auth/check", {}, "Session check requested");
+    if (action === "cancel-login") await command("/api/auth/cancel", {attempt:Number(button.dataset.attempt)});
     if (action === "start") await command("/api/miner/start");
     if (action === "stop") await command("/api/miner/stop");
     if (action === "refresh") await command("/api/inventory/refresh", {}, "Refreshing inventory");
@@ -1379,7 +1516,20 @@ async function searchTwitchCategories(page = null) {
   }
 }
 
-async function command(path, body = {}, successMessage = "") {
+// Keep opposite intents in click order, even while a previous HTTP request is in flight.
+let lastIntent = null;
+function command(path, body = {}, successMessage = "") {
+  if (path !== "/api/miner/start" && path !== "/api/miner/stop") return sendCommand(path, body, successMessage);
+  if (lastIntent?.path === path) return lastIntent.result;
+  const previous = lastIntent;
+  if (previous?.depth >= 32) return Promise.reject(new Error("Too many pending commands. Try again shortly."));
+  const result = (previous?.result || Promise.resolve()).catch(() => {}).then(() => sendCommand(path, body, successMessage))
+    .finally(() => { if (lastIntent?.result === result) lastIntent = null; });
+  lastIntent = {path, result, depth: (previous?.depth || 0) + 1};
+  return result;
+}
+
+async function sendCommand(path, body, successMessage) {
   if (ui.preview) {
     toast("Preview mode is read-only. Remove ?preview=1 to control the miner.");
     return;
@@ -1397,7 +1547,7 @@ async function command(path, body = {}, successMessage = "") {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
     if (successMessage) toast(successMessage);
-    await loadState();
+    await loadState(true);
     return true;
   } finally {
     ui.pendingCommands.delete(commandKey);
@@ -1499,6 +1649,9 @@ function previewState() {
     },
     snapshot: {
       phase: "watching",
+      miningRequested: true,
+      sessionHealth: {renewalMode:"docker_sdk", restartCapable:true, validatedAt:iso(-8), renewedAt:iso(-8),
+        nextValidationAt:iso(52), nextRenewalAt:iso(30), proofExpiresAt:iso(44)},
       currentTask: "Watching willowbyte for No Man's Sky",
       progressSummary: "Iridescent Trail is 62% complete.",
       lastUpdate: iso(-1),

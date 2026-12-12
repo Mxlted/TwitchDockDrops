@@ -27,18 +27,22 @@ class BrowserLoginAdmission(private val clock: () -> Instant = Instant::now) {
         generation++
         code = null; ticket = null; attempts = 0; account = null; revision = 0; state = "closed"
     }
-    @Synchronized fun claim(candidate: String): String {
+    @Synchronized fun claim(candidate: String, managed: Boolean = false): String {
         require(state == "waiting" && clock() < expiresAt && attempts < 5) { "Helper pairing is closed. Request a new code." }
         attempts++
         require(equal(code, candidate)) { "Invalid helper pairing code." }
         code = null
         ticket = random(32)
         state = "connected"
+        // Helper allows 15 minutes of interaction plus bounded browser launch and capture.
+        expiresAt = clock().plusSeconds(if (managed) 960 else 1200)
         return ticket!!
     }
     @Synchronized fun begin(candidate: String): Lease {
         authorize(candidate)
         require(state != "verifying") { "Browser verification is already in progress." }
+        require(state != "failed") { "Request a new login." }
+        if (account == null) expiresAt = clock().plusSeconds(150)
         state = "verifying"
         return Lease(generation, account)
     }
@@ -51,8 +55,12 @@ class BrowserLoginAdmission(private val clock: () -> Instant = Instant::now) {
     @Synchronized fun unchanged(lease: Long) { if (lease == generation && account != null) state = "ready" }
     @Synchronized fun status(candidate: String): String { authorize(candidate); return state }
     @Synchronized fun receipt(candidate: String): Pair<String, Long> = status(candidate) to revision
+    @Synchronized fun deadline(attempt: Long): Instant? =
+        expiresAt.takeIf { generation == attempt && account == null && state in setOf("waiting", "connected", "verifying") }
+    @Synchronized fun deadline(candidate: String): Instant { authorize(candidate); return expiresAt }
+    @Synchronized fun canCommit(lease: Long): Boolean = generation == lease && state == "verifying" && clock() < expiresAt
     @Synchronized fun pending(): Boolean = account == null && clock() < expiresAt && state in setOf("waiting", "connected", "verifying")
-    @Synchronized fun pendingGeneration(): Long? = generation.takeIf { account == null && state != "closed" }
+    @Synchronized fun pendingGeneration(): Long? = generation.takeIf { account == null && state !in setOf("closed", "failed") }
     @Synchronized fun pendingGeneration(candidate: String): Long? = pendingGeneration().takeIf { equal(ticket, candidate) }
     @Synchronized fun hasAcceptedHelper(): Boolean = account != null && clock() < expiresAt
     private fun authorize(candidate: String) {

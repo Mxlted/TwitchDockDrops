@@ -20,13 +20,15 @@ class BrowserRenewalClient(private val port: Int = 8091) : AutoCloseable {
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
         .callTimeout(Duration.ofSeconds(5)).build()
 
-    suspend fun renew(context: BrowserSessionContext, userId: String): BrowserSessionContext = withContext(Dispatchers.IO) {
+    suspend fun renew(context: BrowserSessionContext, userId: String, upgrade: Boolean = false): BrowserSessionContext = withContext(Dispatchers.IO) {
         require(userId.matches(Regex("[1-9][0-9]{0,19}"))) { "Invalid renewal account." }
         val id = UUID.randomUUID().toString()
         try {
             withTimeoutOrNull(180_000) {
                 currentCoroutineContext().ensureActive()
-                request("renew", buildJsonObject { put("id", id); put("context", context.toJson()); put("user_id", userId) })
+                request("renew", buildJsonObject { put("id", id); put("context", context.toJson()); put("user_id", userId)
+                    if (upgrade && context.browserLease != null) put("upgrade", true)
+                })
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val response = request("status")

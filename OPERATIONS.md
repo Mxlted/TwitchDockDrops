@@ -47,16 +47,24 @@ assume one instance per Docker host; override those names for multiple instances
 The former `deployment` branch has been removed. `main` is the supported Git checkout. For a
 drag-and-drop update, use the locally prepared, Git-ignored `docker-server/` folder:
 
-1. Copy its **contents** into the existing server directory containing `compose.yaml`. Replace the
-   supplied source/build files; replace the `src/` and `browser/` directories completely so deleted
-   source files do not linger. Preserve any intentional server-side source edits first.
+1. Back up the volume and its matching key privately. Preserve intentional server-side edits.
+   Copy the folder’s **contents** into the existing server directory containing `compose.yaml`.
+   Replace the supplied build files, including hidden files. Replace `src/` and `browser/` completely
+   so obsolete sources do not linger.
 2. Keep the server's existing `.env` and `twitch-dock-drops-data` volume. The bundle includes only
    `.env.example`; copy it to `.env` and configure it for a fresh installation only.
 3. Run from that server directory:
 
    ```bash
+   docker compose -f compose.yaml -f compose.browser.yaml config --quiet
    docker compose -f compose.yaml -f compose.browser.yaml up --build -d
    ```
+
+4. Check `docker compose -f compose.yaml -f compose.browser.yaml ps` for a healthy app and running
+   browser. Open **Settings → Session health**, check the account and the saved mining choice,
+   then review inventory and pending claims. Keep the same project directory and encryption key.
+   Never run two miners against one volume. Avoid downgrading or restoring an older session during TV rotation. Old software
+   cannot recognize a consumed grant.
 
 The folder contains tracked `src/` (including build-time tests), `browser/`, both Compose files,
 both Gradle files, the root Dockerfile, `.dockerignore`, `.env.example`, and license notices. Docker
@@ -168,14 +176,40 @@ needs a new sign-in. Dashboard web login can save either of the following renewa
   unexpected JVM-process restart can reuse a browser only if their shared network namespace survives.
   An app-container restart does not provide that guarantee; restart both services as described above.
 
-Both modes start renewal five minutes before proof expiry, retry temporary failures with backoff,
-and require matching account/Drops verification before saving. Expired SDK cookies trigger guarded
+Both modes begin renewal up to 13 minutes 30 seconds before the usable proof deadline, subject
+to a shorter window for short-lived proofs. The miner stops using proof 15 seconds before expiry.
+A confirmed early integrity failure also wakes renewal. Both modes back off on temporary failures
+and require matching account and Drops verification before saving. Expired SDK cookies trigger guarded
 recovery with bounded retries; revoked OAuth or a Twitch
 challenge can still require sign-in. A missing retained browser reports reconnect guidance and keeps
 saved credentials. Neither mode guarantees indefinite login. Cancel stops interactive login without
 deleting the saved credential; **Reset Twitch Session** signs out and closes the retained browser.
 Stop mining keeps renewal available without restarting mining when renewal succeeds. Desktop-helper
-sessions retain their existing behavior.
+sessions still require the helper on a running computer.
+
+### Session and mining recovery
+
+- **Session health** separates sign-in deadlines, validated OAuth lifetime and browser proof.
+  Startup and hourly token checks continue when mining is stopped. A failed check retains the
+  account during outages. **Check session** is limited to one request per minute. It can reuse a
+  recent result and respects backoff. If the clock warning appears, synchronize the Docker host
+  and allow 30 seconds for a retry. Keep the original encrypted file and key in place.
+- **Retry restart-capable renewal** is off by default. For a retained browser it permits an
+  independent attempt at renewal time after the first 30 minutes, with more than six minutes of
+  proof left. It tries at most three times per retained login, at least six hours apart. If no
+  suitable cookie or proof is available the retained browser remains the fallback. There is no
+  way to restore a lost temporary browser profile. Reconnect after it closes.
+- **Deadline-aware order** is opt-in. It uses the least spare time among eligible rewards in
+  each existing priority group. Estimates assume continuous viewing and prompt prerequisite
+  claims. Unknown progress stays unknown. Large participant lists rotate after an unsuccessful
+  search. A last-known inventory row cannot enable a watch or a claim.
+- If **Claims paused** appears, preserve the matching `claims-<user-id>.json`. Correct volume
+  permissions or recover the most recent intact file with the app stopped. Avoid deleting pending
+  records. Active mining retries reconciliation on inventory refresh, normally within a minute
+  while paused. When stopped, use **Refresh** after repairing storage.
+- The server rejects an overflowing list or a settings file larger than 512 KiB before replacement.
+  Shorten the saved lists and retry. A storage warning about Start or Stop means the choice holds
+  in memory only. Correct the problem and issue the desired command again before restart.
 
 If Activity says **Browser proof expired**, check the account card in Overview or Settings. A temporary
 failure or an unreachable browser service keeps the saved sign-in and retries automatically.
@@ -199,7 +233,9 @@ use the desktop helper; changing client IDs or disabling container protections d
 
 1. Select **Connect Twitch → Use desktop helper**. Download `login-helper.mjs` from your dashboard to your desktop.
 2. In that directory run `node login-helper.mjs`. Enter the dashboard origin (for example
-   `http://192.168.1.20:8080`) and the displayed pairing code. Complete pairing and login within ten minutes.
+   `http://192.168.1.20:8080`) and the displayed pairing code. Claim the pairing code within ten minutes.
+   After pairing you have up to 15 minutes for interactive sign-in. Close the temporary browser as
+   instructed. The helper reserves extra time for capture and the server separately bounds verification.
 3. Sign in directly on Twitch in the new browser, including any Twitch verification. Close all windows
    of that temporary browser when finished; your everyday profile is not used.
 4. The helper reopens a regular browser briefly, captures a fresh authenticated Drops request, and
@@ -261,8 +297,16 @@ channel. The status in Settings reports whether Discord accepted it.
 Confirmed claims include the game, campaign and reward names. A pending claim later confirmed by
 inventory also sends an alert. Importing previously claimed rewards into history is silent.
 Delivery runs independently of mining. A failed delivery is visible in Settings. Discord rate
-limits pause delivery for the indicated cooldown. Alerts missed while offline or rate-limited
-are available in Claim history.
+limits pause the queue for the indicated cooldown. Only an explicit 429 gets up to two more
+attempts. Timeouts or other ambiguous responses can mean a message was delivered, so they are
+never resent. The queue holds 32 waiting messages in memory. A full queue, a restart or a long
+outage can lose alerts. Claim history remains available independently.
+
+Turn on **Operational alerts** to receive an alert when sign-in needs attention or requested
+mining has gone 30 minutes without an active watch, followed by recovery. A quiet campaign
+period can trigger the latter. The miner checks every 15 seconds, suppresses repeats within the
+same incident and limits each alert type to once per hour per process. Stop ends watch monitoring.
+Short outages and ordinary renewal attempts stay quiet. The setting defaults to off.
 
 **Replace webhook** changes the destination. **Remove webhook** stops notifications on this host.
 The destination applies to accounts used on this host until you remove it. Back up the volume and
@@ -572,9 +616,11 @@ on TV login as your only method.
 TV renewal saves access and refresh tokens together after same-account verification. If an old
 access token expires during renewal, the dashboard shows **Renewing your TV sign-in** and waits for
 the exchange already in progress. Your Start/Stop choice carries through renewal. If Twitch's reply
-to a refresh is lost, reconnect with a new code. A refresh token can be used once. Process death
-between remote rotation and local save can also require login.
-Browser sessions retain their existing renewal behavior.
+to a refresh is lost, reconnect with a new code. A refresh token can be used once. Before sending,
+the miner saves an encrypted pending marker alongside the accepted session. A returned replacement
+pair is saved there before verification. After restart it retries verification from that checkpoint.
+With only the marker, it cannot tell if Twitch used the old grant and will ask for a new code.
+Keep the service running if the dashboard reports an unsaved replacement and correct storage first.
 
 If an older build reported **Invalid TV token expiry** after authorization, rebuild the app with
 the fix and start **Try experimental TV login** again to obtain a fresh code. The old code may have

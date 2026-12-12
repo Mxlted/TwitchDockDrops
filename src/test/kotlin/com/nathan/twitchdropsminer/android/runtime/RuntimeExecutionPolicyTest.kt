@@ -4,6 +4,8 @@ import com.nathan.twitchdropsminer.android.data.model.AppSettings
 import com.nathan.twitchdropsminer.android.data.model.AutoModePriority
 import com.nathan.twitchdropsminer.android.data.model.Campaign
 import com.nathan.twitchdropsminer.android.data.model.CampaignDrop
+import com.nathan.twitchdropsminer.android.data.model.timing
+import com.nathan.twitchdropsminer.android.data.model.withRewardEligibility
 import java.time.Duration
 import java.time.Instant
 import kotlin.test.Test
@@ -14,6 +16,34 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 
 class RuntimeExecutionPolicyTest {
+    @Test fun `deadline mode spends the smallest feasible margin within explicit priority`() {
+        val now = Instant.parse("2026-09-22T00:00:00Z")
+        val settings = AppSettings(selectedGamePriority = listOf("Pinned")).normalized()
+        val first = campaign("short", true, 45).copy(gameName = "Pinned", endsAt = now.plusSeconds(10000))
+        val tight = campaign("tight", true, 10).copy(gameName = "Pinned",
+            drops = listOf(drop("tight-drop", 10, endsAt = now.plusSeconds(3100))))
+        val other = campaign("outside", true, 5).copy(endsAt = now.plusSeconds(3310))
+        val source = listOf(other, first, tight)
+        fun order(enabled: Boolean) = CampaignPrioritySelector.orderedCandidates(settings.copy(deadlineAware = enabled), source, now).map { it.id }
+        assertEquals(listOf("short", "tight", "outside"), order(false))
+        assertEquals(listOf("tight", "short", "outside"), order(true))
+        assertEquals(100L, tight.timing(now).marginSeconds)
+        val unknown = tight.copy(drops = listOf(tight.drops.single().copy(progressKnown = false)))
+        assertNull(unknown.timing(now).minutes)
+    }
+
+    @Test fun `watch budget counts shared prerequisites once and excludes unwanted drops`() {
+        val now = Instant.parse("2026-09-22T00:00:00Z")
+        val root = drop("root", 40)
+        val later = drop("second", 30).copy(preconditionDropIds = listOf("root"))
+        val source = campaign("chain", true).copy(endsAt = now.plusSeconds(6000),
+            drops = listOf(root, later, later.copy(id = "third"), drop("skip")))
+        val result = source.withRewardEligibility(AppSettings(excludedRewardNames = listOf("skip")), now).timing(now)
+        assertEquals(80L, result.minutes)
+        assertEquals(1200L, result.marginSeconds)
+        assertTrue(result.pendingPrerequisite)
+    }
+
     @Test
     fun `returning category inherits its saved rank ahead of connected fallback games`() {
         val now = Instant.parse("2026-09-22T00:00:00Z")

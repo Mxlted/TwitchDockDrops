@@ -14,15 +14,19 @@ class ClaimHistoryStore(
     private val directory: Path,
     private val cooldown: Duration = Duration.ofMinutes(5),
     private val onClaimed: (Campaign, CampaignDrop) -> Unit = { _, _ -> },
+    private val onChanged: (String, Long) -> Unit = { _, _ -> },
     private val now: () -> Instant = Instant::now,
 ) {
+    @Volatile var revision = 0L
+        private set
+
     private fun file(account: String): Path {
         require(account.matches(Regex("[0-9]{1,30}"))) { "Invalid history account." }
         return directory.resolve("claims-$account.json")
     }
     private fun load(account: String): List<JsonObject> {
         val path = file(account)
-        if (!Files.exists(path)) return emptyList()
+        if (Files.notExists(path)) return emptyList()
         try {
             require(Files.size(path) <= 4 * 1024 * 1024)
             val root = Json.parseToJsonElement(Files.readString(path)).jsonObject
@@ -52,6 +56,8 @@ class ClaimHistoryStore(
         }.toString()
         require(serialized.toByteArray(Charsets.UTF_8).size <= 4 * 1024 * 1024) { "Claim history storage is full; its file was preserved." }
         AtomicFiles.writeString(file(account), serialized, ownerOnly = true)
+        revision++
+        onChanged(account, revision)
     }
     private fun record(campaign: Campaign, drop: CampaignDrop, state: String) = buildJsonObject {
         require(campaign.id.length in 1..500 && drop.id.length in 1..500) { "Claim identifiers exceed storage limits." }
@@ -68,6 +74,7 @@ class ClaimHistoryStore(
     }
 
     @Synchronized fun view(account: String): String = buildJsonObject {
+        put("userId", account)
         put("records", JsonArray(load(account).asReversed()))
     }.toString()
 
@@ -96,6 +103,7 @@ class ClaimHistoryStore(
         val before = records
         val recovered = mutableListOf<Pair<Campaign, CampaignDrop>>()
         for (campaign in campaigns) for (drop in campaign.drops) {
+            if (campaign.stale || drop.stale || !campaign.accountStateUsable) continue
             val previous = records.firstOrNull { it.matches(campaign.id, drop.id) }
             if (previous?.get("state")?.jsonPrimitive?.content == "confirmed") continue
             if (drop.isClaimed) {

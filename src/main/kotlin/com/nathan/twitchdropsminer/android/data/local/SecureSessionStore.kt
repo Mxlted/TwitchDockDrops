@@ -20,9 +20,18 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
+/** Only the accepted session may be used for mining. A rotating TV grant is never replayable. */
+internal class SessionRecord(
+    val accepted: StoredTwitchSession,
+    val rotating: Boolean = false,
+    val candidate: StoredTwitchSession? = null,
+    val retryAt: Instant? = null,
+)
+
 class SecureSessionStore(
     internal val dataDirectory: Path,
     configuredKey: String? = null,
+    private val clock: () -> Instant = Instant::now,
 ) {
     private val sessionFile = dataDirectory.resolve("session.enc")
     private val discordFile = dataDirectory.resolve("discord-webhook.enc")
@@ -37,7 +46,38 @@ class SecureSessionStore(
 
     @Synchronized
     fun saveTwitchSession(session: StoredTwitchSession) {
+        writeRecord(SessionRecord(session))
+    }
+
+    @Synchronized
+    internal fun checkpointTv(record: SessionRecord) {
+        val current = checkNotNull(readRecord())
+        check(current.accepted == record.accepted && record.accepted.browserContext == null &&
+            record.accepted.clientId == com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId &&
+            record.accepted.refreshToken != null && current.candidate == null)
+        // An exchange must be durably marked before sending, including after a safe deferral.
+        check(if (current.rotating) record.candidate != null || record.retryAt != null
+            else record.rotating && record.candidate == null)
+        record.candidate?.let {
+            check(it.userId == record.accepted.userId && it.clientId == record.accepted.clientId &&
+                it.deviceId == record.accepted.deviceId && it.browserContext == null && !it.refreshToken.isNullOrBlank())
+        }
+        writeRecord(record)
+    }
+
+    private fun writeRecord(record: SessionRecord) {
+        val session = record.accepted
         val plainText = buildJsonObject {
+            if (record.rotating) put("tvExchangePending", true)
+            record.retryAt?.let { put("tvRetryAt", it.toString()) }
+            record.candidate?.let { next ->
+                put("tvCandidate", buildJsonObject {
+                    put("accessToken", next.accessToken)
+                    put("refreshToken", requireNotNull(next.refreshToken))
+                    put("savedAt", next.savedAt.toString())
+                    next.tokenExpiresAt?.let { put("tokenExpiresAt", it.toString()) }
+                })
+            }
             put("accessToken", session.accessToken)
             session.clientId?.let { put("clientId", it) }
             session.refreshToken?.let { put("refreshToken", it) }
@@ -45,6 +85,7 @@ class SecureSessionStore(
             put("userId", session.userId)
             put("deviceId", session.deviceId)
             put("savedAt", session.savedAt.toString())
+            session.renewedAt?.let { put("renewedAt", it.toString()) }
             session.username?.let { put("username", it) }
             session.browserContext?.let { put("browserContext", it.toJson()) }
         }.toString().toByteArray(Charsets.UTF_8)
@@ -76,6 +117,7 @@ class SecureSessionStore(
         purpose?.let { cipher.updateAAD(it.toByteArray(Charsets.UTF_8)) }
         val encrypted = cipher.doFinal(plainText)
         val envelope = byteArrayOf(1) + initializationVector + encrypted
+        if (file == sessionFile) require(4L * ((envelope.size + 2) / 3) <= MaxSessionEnvelopeBytes)
         AtomicFiles.writeString(
             file,
             Base64.getEncoder().encodeToString(envelope),
@@ -92,15 +134,17 @@ class SecureSessionStore(
         return cipher.doFinal(envelope, 13, envelope.size - 13)
     }
 
+    fun twitchSession(): StoredTwitchSession? = readRecord()?.accepted
+
     @Synchronized
-    fun twitchSession(): StoredTwitchSession? {
-        if (!Files.exists(sessionFile)) return null
+    internal fun readRecord(): SessionRecord? {
+        if (Files.notExists(sessionFile)) return null
         return try {
             require(Files.size(sessionFile) <= MaxSessionEnvelopeBytes) {
                 "Encrypted session exceeds the safe size limit."
             }
             val root = Json.parseToJsonElement(readEncrypted(sessionFile).toString(Charsets.UTF_8)) as JsonObject
-            StoredTwitchSession(
+            val accepted = StoredTwitchSession(
                 accessToken = root.requiredString("accessToken"),
                 clientId = root["clientId"]?.jsonPrimitive?.contentOrNull,
                 refreshToken = root["refreshToken"]?.jsonPrimitive?.contentOrNull,
@@ -108,11 +152,25 @@ class SecureSessionStore(
                 userId = root.requiredString("userId"),
                 deviceId = root.requiredString("deviceId"),
                 savedAt = Instant.parse(root.requiredString("savedAt")),
-                browserContext = root["browserContext"]?.let { BrowserSessionContext.parse(it as JsonObject) },
+                browserContext = root["browserContext"]?.let { BrowserSessionContext.parse(it as JsonObject, clock()) },
+                renewedAt = root["renewedAt"]?.jsonPrimitive?.contentOrNull?.let(Instant::parse),
                 username = root["username"]?.jsonPrimitive?.contentOrNull,
-            ).also {
-                loadStatus = PersistenceStatus(PersistenceFileState.Loaded)
+            )
+            val rotating = root["tvExchangePending"]?.let { require(it == kotlinx.serialization.json.JsonPrimitive(true)); true } ?: false
+            val candidate = root["tvCandidate"]?.let { value ->
+                require(rotating && accepted.refreshToken != null)
+                val next = value as JsonObject
+                accepted.copy(accessToken = next.requiredString("accessToken"), refreshToken = next.requiredString("refreshToken"),
+                    savedAt = Instant.parse(next.requiredString("savedAt")),
+                    tokenExpiresAt = next["tokenExpiresAt"]?.jsonPrimitive?.contentOrNull?.let(Instant::parse))
             }
+            val retry = root["tvRetryAt"]?.jsonPrimitive?.contentOrNull?.let(Instant::parse)
+            loadStatus = PersistenceStatus(PersistenceFileState.Loaded)
+            SessionRecord(accepted, rotating, candidate, retry)
+        } catch (_: com.nathan.twitchdropsminer.android.data.model.SessionClockSkew) {
+            loadStatus = PersistenceStatus(PersistenceFileState.ClockSkew,
+                "Saved browser time is ahead of this server. Synchronize the host clock. The encrypted session is preserved and will be checked again.")
+            null
         } catch (error: AEADBadTagException) {
             if (configuredKeyProvided) {
                 loadStatus = PersistenceStatus(
@@ -131,7 +189,7 @@ class SecureSessionStore(
                 )
             }
             null
-        } catch (error: java.nio.file.AccessDeniedException) {
+        } catch (error: java.io.IOException) {
             loadStatus = PersistenceStatus(
                 PersistenceFileState.Unreadable,
                 "The encrypted Twitch session is unreadable; correct data-directory permissions.",

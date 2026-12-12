@@ -102,7 +102,23 @@ shows the active renewal mode. Existing sessions with a refresh token or a saved
 cookie resume renewal after an upgrade. Older browser sessions can switch modes by reconnecting.
 If browser access expires while watching, the account card shows the next retry time or offers
 **Reconnect Twitch**. Reconnecting keeps your game priorities, exclusions, and saved Start/Stop choice.
-Canceling an unfinished web sign-in restores the previously saved login, if available.
+Canceling an unfinished sign-in, denial or code expiry restores the previously saved login when
+available. **Stop miner** stays available while a requested watch is waiting for authentication.
+
+### Running unattended
+
+Use **Open dashboard login** with both Docker services. Check **Settings → Session health** after
+**Finish sign-in**. A saved renewal cookie and **After restart → Can renew** are the preferred
+combination for an unattended server. A retained session can optionally **Retry restart-capable
+renewal** while its signed-in browser still works. Keep both services running until the upgrade
+has been verified and saved. Twitch can still require a new sign-in.
+
+OAuth is checked at startup and at least hourly while Twitch is available, including when stopped.
+**Check session** requests a shared, rate-limited validation. Browser proof renews separately,
+before its hard cutoff or after a confirmed early integrity rejection. Unknown expiry means Twitch
+did not supply a reliable deadline. TV rotation now checkpoints a pending exchange and any returned
+pair in encrypted storage. If a reply was lost, request a new code. See the
+[upgrade and recovery guide](OPERATIONS.md#server-copy-folder) before updating.
 See [browser login](./OPERATIONS.md#browser-login) for setup and troubleshooting.
 To receive claim alerts, open **Settings → Discord notifications → Add webhook**. Save the channel's
 webhook URL, then select **Send test message** to check delivery. [Discord setup](./OPERATIONS.md#discord-notifications)
@@ -134,7 +150,13 @@ The interface is a flat, Twitch-purple dashboard that keeps the important parts 
   cached for five minutes. You can also search loaded/saved categories or narrow to active or linked
   campaigns.
 - **Activity** explains what the miner selected, refreshed, watched, or claimed, above the runtime log.
-- **Claim history** shows saved confirmations and claims awaiting reconciliation for your current account.
+- **Claim history** refreshes when the current account's records change. A pending entry waits for
+  fresh inventory. Damaged history pauses claims while independent watching can continue.
+- **Deadline-aware order** uses remaining eligible minutes and time to spare within your priority
+  groups. It defaults to off. **Up next** shows the server's estimate, including prerequisite waits.
+  It cannot predict channel availability or guarantee a reward.
+- **Operational alerts** is optional in Discord settings. It reports required sign-in, prolonged
+  interruptions and recovery alongside existing confirmed reward notifications.
 - **Settings** controls timing, Auto Mode order, fallback behavior, and resets, and reports the
   service version, uptime, and Twitch connection. Enable **Prefer channels I follow** to favor a
   followed stream when the available rewards match. The preference defaults to off.

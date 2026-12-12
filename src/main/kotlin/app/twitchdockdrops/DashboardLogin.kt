@@ -25,10 +25,13 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
     private var managedTicket: String? = null
     @Volatile private var closing = false
     @Volatile private var status = View("", "idle", "")
-    private data class View(val id: String, val state: String, val error: String, val approval: Long? = null)
+    private data class View(val id: String, val state: String, val error: String, val approval: Long? = null, val deadline: Long? = null)
 
     fun view(): JsonObject = status.let { view -> buildJsonObject {
         put("id", view.id); put("state", view.state); put("error", view.error)
+        if (view.state in setOf("starting", "interactive", "capturing")) view.deadline?.let {
+            put("remainingSeconds", ((it - System.currentTimeMillis()) / 1000).coerceIn(0, 960))
+        }
         view.approval?.let { generation ->
             put("mode", "activation")
             if (view.state in setOf("interactive", "starting")) {
@@ -57,7 +60,9 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
                         check(response["id"]?.jsonPrimitive?.content == id) { "Browser login was replaced." }
                         val state = response["state"]?.jsonPrimitive?.content
                         when (state) {
-                            "interactive", "starting", "capturing", "ready" -> publish(id, state)
+                            "interactive", "starting", "capturing", "ready" -> publish(id, state, deadline =
+                                minOf(response["deadline"]?.jsonPrimitive?.longOrNull ?: Long.MAX_VALUE,
+                                    runtime.browserLoginDeadline(ticket).toEpochMilli()))
                             "failed" -> throw LoginFailure(browserFailureMessage(response["error"]?.jsonPrimitive?.content))
                             else -> error("Unexpected browser state")
                         }
@@ -157,8 +162,8 @@ class DashboardLogin(private val runtime: LocalMinerRuntime, private val port: I
         }
     }
 
-    @Synchronized private fun publish(id: String, state: String, error: String = "") {
-        if (status.id == id) status = status.copy(state = state, error = error)
+    @Synchronized private fun publish(id: String, state: String, error: String = "", deadline: Long? = null) {
+        if (status.id == id) status = status.copy(state = state, error = error, deadline = deadline)
     }
 
     @Synchronized fun cancel() {

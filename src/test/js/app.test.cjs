@@ -10,11 +10,15 @@ function client(fetch = () => { throw new Error('Unexpected request'); }) {
     URLSearchParams,
     AbortController,
     fetch,
+    EventSource: class {
+      addEventListener(_, handler) { this.emit = state => handler({data:JSON.stringify(state)}); }
+      close() {}
+    },
     document: { documentElement: { dataset: {} }, querySelector: () => ({}), addEventListener() {} },
-    window: { location: { search: '?preview=active' }, addEventListener() {}, setTimeout, clearTimeout },
+    window: { location: { search: '?preview=active' }, addEventListener() {}, EventSource: true, setInterval: () => 1, clearInterval() {}, setTimeout, clearTimeout },
   });
   const source = fs.readFileSync(path.join(__dirname, '../../main/resources/web/app.js'), 'utf8');
-  vm.runInContext(source + '\nrender = () => {}; this.client = { ui, previewState, renderGamePriorities, renderCampaigns, renderQueue, renderWatchCard, renderCampaignLink, searchTwitchCategories, cancelGameSearch, renderBrowserLoginHero, renderLoginPreparingHero, renderLoginOptions, renderAccountOverview, renderOverview, renderSettings, handleClick };', context);
+  vm.runInContext(source + '\nrender = renderConnection = () => {}; this.client = { ui, connectEvents, applyState, loadState, loadClaimHistory, renderHistory, command, previewState, renderGamePriorities, renderCampaigns, renderQueue, renderWatchCard, renderCampaignLink, searchTwitchCategories, cancelGameSearch, renderBrowserLoginHero, renderLoginPreparingHero, renderLoginOptions, renderAccountOverview, renderOverview, renderSettings, handleClick };', context);
   return context.client;
 }
 
@@ -520,4 +524,68 @@ test('TV catalog status and unknown progress are rendered without claiming accou
   assert.match(html, /Progress unknown/);
   assert.match(html, /\?\/120 min/);
   assert.doesNotMatch(html, /<script>/);
+});
+
+test('state events outrank older poll successes, failures and closed streams', async () => {
+  for (const fails of [false,true]) {
+    let resolve, calls = 0;
+    const c = client(() => new Promise(done => { resolve = done; calls++; }));
+    c.ui.preview = false;
+    const poll = c.loadState();
+    await c.loadState();
+    assert.equal(calls, 1);
+    c.connectEvents();
+    const oldStream = c.ui.eventSource;
+    c.connectEvents();
+    c.ui.eventSource.emit({snapshot:{marker:"new"}});
+    oldStream.emit({snapshot:{marker:"old"}});
+    oldStream.onerror();
+    resolve({ok:!fails, status:503, json:async () => ({snapshot:{marker:"late"}})});
+    await poll;
+    assert.equal(c.ui.data.snapshot.marker,"new");
+    assert.equal(c.ui.connected,true);
+    assert.equal(calls,1);
+  }
+});
+
+test('a pending claim refresh cannot leak into a different account', async () => {
+  let resolve;
+  const c = client(() => new Promise(done => { resolve = done; }));
+  c.ui.preview = false;
+  const data = c.previewState();
+  c.applyState(data);
+  const pending = c.loadClaimHistory();
+  const other = c.previewState();
+  other.snapshot.account.userId = "999";
+  c.applyState(other);
+  resolve({ok:true,json:async () => ({userId:data.snapshot.account.userId, records:[{reward:"wrong-account"}]})});
+  await pending;
+  assert.doesNotMatch(c.renderHistory(other),/wrong-account/);
+  other.snapshot.claimRevision = 2;
+  const current = c.loadClaimHistory();
+  resolve({ok:true,json:async () => ({userId:"999", records:[{reward:"New", state:"pending"}]})});
+  await current;
+  assert.equal(c.ui.historyRevision,2);
+  assert.match(c.renderHistory(other),/Pending reconciliation/);
+});
+
+test('slow commands keep stop start stop in order and combine consecutive duplicates', async () => {
+  const commands = [];
+  const c = client(async path => {
+    if (path !== "/api/state") commands.push(path);
+    return {ok:true,json:async () => c.previewState()};
+  });
+  c.ui.preview = false;
+  await Promise.all(["stop","stop","start","stop"].map(intent => c.command("/api/miner/"+intent)));
+  assert.deepEqual(commands,["/api/miner/stop","/api/miner/start","/api/miner/stop"]);
+});
+
+test('session health separates expiry and retry information and escapes diagnostics', () => {
+  const c = client();
+  const data = c.previewState();
+  data.snapshot.sessionHealth = {renewalMode:"docker_retained",validationIssue:"<untrusted>",proofExpiresAt:"2027-01-01T10:00:00Z"};
+  const markup = c.renderSettings(data);
+  for (const label of ["Session health","Retained Docker browser","OAuth expires","Unknown","Browser proof expires",
+      "check-session","upgradeRetainedBrowser","operationalAlerts","deadlineAware","&lt;untrusted&gt;"]) assert.ok(markup.includes(label), label);
+  assert.doesNotMatch(markup,/<untrusted>|Code expires/);
 });

@@ -5,6 +5,7 @@ data
 docker-server
 .env
 /TwitchDropsMinerAndroid/
+/TwitchDropsMiner/
 **/build
 **/.gradle
 **/.idea

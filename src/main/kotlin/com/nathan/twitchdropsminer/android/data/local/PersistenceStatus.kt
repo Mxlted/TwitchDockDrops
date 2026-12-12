@@ -6,6 +6,7 @@ enum class PersistenceFileState {
     Corrupt,
     KeyMismatched,
     Unreadable,
+    ClockSkew,
 }
 
 data class PersistenceStatus(

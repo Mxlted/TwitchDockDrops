@@ -721,6 +721,14 @@ h1, h2, h3, h4 {
   gap: 0;
 }
 
+.health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 0 32px;
+}
+
+.health-grid .fact-row { flex-wrap: wrap; gap: 4px 16px; }
+.health-grid .fact-row span:last-child { margin-left: auto; }
 .fact-row {
   display: flex;
   justify-content: space-between;
@@ -1275,6 +1283,12 @@ h1, h2, h3, h4 {
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.queue-copy > .queue-estimate {
+  white-space: normal;
+  line-height: 1.45;
+  margin-top: 4px;
 }
 
 /* Lists ------------------------------------------------------------------ */

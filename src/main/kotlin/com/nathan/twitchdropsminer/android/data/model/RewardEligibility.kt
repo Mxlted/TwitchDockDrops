@@ -20,6 +20,7 @@ fun Campaign.withRewardEligibility(settings: AppSettings, now: Instant = Instant
     }
     fun reason(id: String, depth: Int = 0): String? {
         val drop = byId[id] ?: return "Missing prerequisite: $id"
+        if (stale || drop.stale) return "Waiting for fresh inventory".also { reasons[id] = it }
         if (drop.isClaimed) { earliestFinish[id] = now; return null }
         if (reasons.containsKey(id)) return reasons[id]
         if (depth >= 256 || !paths.add(id)) return "Cyclic or excessively deep prerequisite chain"
@@ -66,7 +67,7 @@ fun Campaign.withRewardEligibility(settings: AppSettings, now: Instant = Instant
             drop.rewards.ifEmpty { listOf(DropReward("", "UNKNOWN")) }.any { it.filterType() in settings.allowedRewardTypes })
     }.forEach { include(it.id) }
     return copy(drops = drops.map { drop ->
-        val blocked = if (drop.isClaimed) null else reasons[drop.id] ?: when {
+        val blocked = if (stale || drop.stale) "Waiting for fresh inventory" else if (drop.isClaimed) null else reasons[drop.id] ?: when {
             drop.id !in included -> "Filtered by reward type"
             drop.preconditionDropIds.any { byId[it]?.isClaimed != true } -> "Waiting for prerequisite claims"
             else -> null

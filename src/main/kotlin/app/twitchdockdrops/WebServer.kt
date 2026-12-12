@@ -1,5 +1,7 @@
 package app.twitchdockdrops
 
+import com.nathan.twitchdropsminer.android.data.model.nextDisplayBoundary
+
 import com.nathan.twitchdropsminer.android.data.local.GamePriorityLimitException
 import com.nathan.twitchdropsminer.android.data.local.LogRepository
 import com.nathan.twitchdropsminer.android.data.local.SettingsRepository
@@ -225,7 +227,12 @@ class WebServer(
                     when (exchange.requestURI.path) {
                         "/api/auth/browser/claim" -> {
                             body.onlyFields("code")
-                            buildJsonObject { put("ticket", runtime.claimBrowserLogin(body.requiredString("code", 32))) }
+                            val ticket = runtime.claimBrowserLogin(body.requiredString("code", 32))
+                            buildJsonObject {
+                                put("ticket", ticket)
+                                put("expiresAt", runtime.browserLoginDeadline(ticket).toString())
+                                put("interactiveSeconds", 900)
+                            }
                         }
                         "/api/auth/browser/status" -> {
                             body.onlyFields("ticket")
@@ -260,6 +267,8 @@ class WebServer(
             }
         } catch (error: RequestException) {
             throw error
+        } catch (error: com.nathan.twitchdropsminer.android.data.local.SettingsLimitException) {
+            throw RequestException(409, error.message ?: "Settings exceed the saved limits.")
         } catch (error: GamePriorityLimitException) {
             throw RequestException(409, error.message ?: "The saved game list is full.")
         } catch (_: IOException) {
@@ -280,6 +289,10 @@ class WebServer(
         val expectedMethod = if (path == "/api/settings") "PUT" else "POST"
         if (method != expectedMethod) {
             throw RequestException(405, "Method not allowed.")
+        }
+        fun admitted(accepted: Boolean): Boolean {
+            if (!accepted) throw RequestException(503, "The miner command queue is full. Try again shortly.")
+            return true
         }
         return when (path) {
             "/api/notifications/discord/save", "/api/notifications/discord/remove", "/api/notifications/discord/test" -> {
@@ -302,13 +315,21 @@ class WebServer(
                     }
                 }
             }
-            "/api/auth/tv/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startTvAuthentication(); true }
-            "/api/auth/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startAuthentication(); true }
-            "/api/auth/browser/start" -> body.noFields().let { dashboardLogin?.cancel(); runtime.startBrowserAuthentication(); true }
-            "/api/auth/replace" -> body.noFields().let { dashboardLogin?.cancel(); runtime.replaceAuthentication(); true }
-            "/api/miner/start" -> body.noFields().let { runtime.startMining(); true }
-            "/api/miner/stop" -> body.noFields().let { runtime.stopMining(); true }
-            "/api/inventory/refresh" -> body.noFields().let { runtime.refreshInventory(); true }
+            "/api/auth/cancel" -> {
+                body.onlyFields("attempt")
+                admitted(runtime.cancelLogin(body.requiredLong("attempt", 1L..Long.MAX_VALUE)))
+            }
+            "/api/auth/check" -> body.noFields().let {
+                if (!runtime.checkSession()) throw RequestException(429, "Connect Twitch or wait a minute before checking again.")
+                true
+            }
+            "/api/auth/tv/start" -> body.noFields().let { dashboardLogin?.cancel(); admitted(runtime.startTvAuthentication()) }
+            "/api/auth/start" -> body.noFields().let { dashboardLogin?.cancel(); admitted(runtime.startAuthentication()) }
+            "/api/auth/browser/start" -> body.noFields().let { dashboardLogin?.cancel(); admitted(runtime.startBrowserAuthentication()) }
+            "/api/auth/replace" -> body.noFields().let { dashboardLogin?.cancel(); admitted(runtime.replaceAuthentication()) }
+            "/api/miner/start" -> body.noFields().let { admitted(runtime.startMining()) }
+            "/api/miner/stop" -> body.noFields().let { admitted(runtime.stopMining()) }
+            "/api/inventory/refresh" -> body.noFields().let { admitted(runtime.refreshInventory()) }
             "/api/session/reset" -> body.noFields().let { dashboardLogin?.cancel(); runtime.resetSessionAndJoin(); false }
             "/api/logs/clear" -> body.noFields().let { logRepository.clear(); false }
             "/api/channels/find" -> body.noFields().let { runtime.findNewChannel(); true }
@@ -362,6 +383,9 @@ class WebServer(
                     "watchIntervalSeconds",
                     "inventoryRefreshMinutes",
                     "fallbackToOtherGames",
+                    "deadlineAware",
+                    "operationalAlerts",
+                    "upgradeRetainedBrowser",
                     "preferFollowedChannels",
                     "debugLogging",
                     "allowedRewardTypes",
@@ -376,6 +400,9 @@ class WebServer(
                             ?: current.inventoryRefreshMinutes,
                         fallbackToOtherGames = body.optionalBoolean("fallbackToOtherGames")
                             ?: current.fallbackToOtherGames,
+                        deadlineAware = body.optionalBoolean("deadlineAware") ?: current.deadlineAware,
+                        operationalAlerts = body.optionalBoolean("operationalAlerts") ?: current.operationalAlerts,
+                        upgradeRetainedBrowser = body.optionalBoolean("upgradeRetainedBrowser") ?: current.upgradeRetainedBrowser,
                         preferFollowedChannels = body.optionalBoolean("preferFollowedChannels")
                             ?: current.preferFollowedChannels,
                         allowedRewardTypes = body.optionalFilterList("allowedRewardTypes", 80)?.toSet() ?: current.allowedRewardTypes,
@@ -431,11 +458,17 @@ class WebServer(
             exchange.sendResponseHeaders(200, 0)
             exchange.responseBody.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
                 var lastSource: StateSource? = null
+                var boundary: java.time.Instant? = null
+                var previousTime = java.time.Instant.MIN
                 var nextKeepAliveAt = 0L
                 while (!Thread.currentThread().isInterrupted) {
                     val source = currentStateSource()
                     val now = System.nanoTime()
-                    val wroteEvent = if (source != lastSource) {
+                    val time = java.time.Instant.now()
+                    val due = time < previousTime || boundary?.let { time >= it } == true
+                    previousTime = time
+                    val wroteEvent = if (source != lastSource || due) {
+                        boundary = source.snapshot.nextDisplayBoundary(time)
                         writer.write("event: state\n")
                         writer.write("data: ")
                         writer.write(currentState(source))
@@ -586,6 +619,8 @@ private val MutationRoutes = setOf(
     "/api/notifications/discord/remove",
     "/api/notifications/discord/test",
     "/api/auth/browser/start",
+    "/api/auth/cancel",
+    "/api/auth/check",
     "/api/auth/tv/start",
     "/api/auth/start",
     "/api/auth/replace",

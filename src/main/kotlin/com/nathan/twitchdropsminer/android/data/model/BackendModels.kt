@@ -50,6 +50,7 @@ data class StoredTwitchSession(
     val clientId: String? = null,
     val refreshToken: String? = null,
     val tokenExpiresAt: Instant? = null,
+    val renewedAt: Instant? = null,
 )
 
 data class MinerStatus(
@@ -85,6 +86,7 @@ data class CampaignDrop(
     val eligibleByFilter: Boolean = true,
     val claimEvidenceKnown: Boolean = false,
     val progressKnown: Boolean = true,
+    val stale: Boolean = false,
 ) {
     val watchedMinutes: Int
         get() = if (requiredMinutes > 0) {
@@ -138,6 +140,7 @@ data class Campaign(
     val gameId: String? = null,
     val publicCatalog: Boolean = false,
     val accountStateUsable: Boolean = true,
+    val stale: Boolean = false,
     val previouslyUnlinked: Boolean = false,
     val tvSource: TvCampaignSource? = null,
     val tvParticipantHints: TvParticipantHints? = null,
@@ -187,7 +190,7 @@ data class Campaign(
         !drop.isClaimed && (drop.canClaim || drop.hasCompletedProgress) && claimRequiresAccountLink(drop)
 
     fun hasEarnableDropsAt(now: Instant): Boolean = drops.any {
-            !it.isClaimed && !awaitsAccountLink(it) &&
+            !it.stale && !it.isClaimed && !awaitsAccountLink(it) &&
                 (
                     (it.remainingMinutes > 0 && it.isWatchableAt(now)) ||
                         it.canClaim ||
@@ -202,7 +205,7 @@ data class Campaign(
         if (startsAt != null && now.isBefore(startsAt)) {
             return false
         }
-        return active || upcoming || startsAt != null
+        return active || (startsAt != null && !now.isBefore(startsAt))
     }
 
     fun isWatchableAt(now: Instant): Boolean =
@@ -233,16 +236,16 @@ data class Campaign(
         preferredDropId: String? = null,
         now: Instant = Instant.now(),
     ): CampaignDrop? {
-        if (!isActiveAt(now)) return null
+        if (stale || !accountStateUsable || !isActiveAt(now)) return null
         val orderedDrops = drops.inEarningOrder()
         val knownDropIds = drops.mapTo(mutableSetOf()) { drop -> drop.id }
         val claimedDropIds = drops
             .asSequence()
-            .filter { drop -> drop.isClaimed }
+            .filter { drop -> drop.isClaimed && !drop.stale }
             .map { drop -> drop.id }
             .toSet()
         val farmableDrops = orderedDrops.filter { drop ->
-            !drop.isClaimed && !awaitsAccountLink(drop) &&
+            !drop.stale && !drop.isClaimed && !awaitsAccountLink(drop) &&
                 drop.requiredMinutes > 0 &&
                 drop.remainingMinutes > 0 &&
                 !drop.hasCompletedProgress &&
@@ -262,13 +265,13 @@ data class Campaign(
         val knownDropIds = drops.mapTo(mutableSetOf()) { drop -> drop.id }
         val claimedDropIds = drops
             .asSequence()
-            .filter { drop -> drop.isClaimed }
+            .filter { drop -> drop.isClaimed && !drop.stale }
             .map { drop -> drop.id }
             .toSet()
         val preferredDrop = preferredDropId?.let { id ->
             drops.firstOrNull { drop ->
                 drop.id == id &&
-                    !drop.isClaimed && !awaitsAccountLink(drop) &&
+                    !drop.stale && !drop.isClaimed && !awaitsAccountLink(drop) &&
                     (
                         (
                             drop.requiredMinutes > 0 &&
@@ -286,7 +289,7 @@ data class Campaign(
         }
         return watchableDrop(preferredDropId, now)
             ?: orderedDrops.firstOrNull { drop ->
-                !drop.isClaimed && !awaitsAccountLink(drop) &&
+                !drop.stale && !drop.isClaimed && !awaitsAccountLink(drop) &&
                     (drop.canClaim || drop.hasCompletedProgress) &&
                     drop.hasSatisfiedPrerequisites(knownDropIds, claimedDropIds)
             }
@@ -296,7 +299,7 @@ data class Campaign(
         val knownDropIds = drops.mapTo(mutableSetOf()) { candidate -> candidate.id }
         val claimedDropIds = drops
             .asSequence()
-            .filter { candidate -> candidate.isClaimed }
+            .filter { candidate -> candidate.isClaimed && !candidate.stale }
             .map { candidate -> candidate.id }
             .toSet()
         return drop.hasSatisfiedPrerequisites(knownDropIds, claimedDropIds)
@@ -306,11 +309,12 @@ data class Campaign(
         val knownDropIds = drops.mapTo(mutableSetOf()) { candidate -> candidate.id }
         val claimedDropIds = drops
             .asSequence()
-            .filter { candidate -> candidate.isClaimed }
+            .filter { candidate -> candidate.isClaimed && !candidate.stale }
             .map { candidate -> candidate.id }
             .toSet()
+        if (stale || !accountStateUsable) return emptyList()
         return drops.inEarningOrder().filter { drop ->
-            !drop.isClaimed && drop.eligibleByFilter && !awaitsAccountLink(drop) &&
+            !drop.stale && !drop.isClaimed && drop.eligibleByFilter && !awaitsAccountLink(drop) &&
                 (drop.canClaim || drop.hasCompletedProgress) &&
                 drop.hasSatisfiedPrerequisites(knownDropIds, claimedDropIds)
         }
@@ -318,7 +322,7 @@ data class Campaign(
 }
 
 fun CampaignDrop.isWatchableAt(now: Instant): Boolean =
-    eligibleByFilter && blockedReason == null && (startsAt == null || !now.isBefore(startsAt)) &&
+    !stale && eligibleByFilter && blockedReason == null && (startsAt == null || !now.isBefore(startsAt)) &&
         (endsAt == null || now.isBefore(endsAt))
 
 private fun CampaignDrop.hasSatisfiedPrerequisites(

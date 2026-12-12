@@ -37,6 +37,9 @@ internal object DropClaimResolver {
         campaign: Campaign,
         drop: CampaignDrop,
     ): DropClaimPreparation {
+        if (campaign.stale || drop.stale || !campaign.accountStateUsable || !campaign.isDropUnlocked(drop)) {
+            return DropClaimPreparation.NotClaimable("Waiting for fresh inventory and prerequisite claims.")
+        }
         if (drop.isClaimed) {
             return DropClaimPreparation.NotClaimable("Drop is already claimed.")
         }
@@ -94,9 +97,11 @@ internal class ClaimAttemptTracker(
     private val failureCooldown: Duration = DefaultClaimFailureCooldown,
     private val now: () -> Instant = Instant::now,
 ) {
-    private val attempts = mutableMapOf<String, ClaimAttemptRecord>()
+    private val attempts = object : LinkedHashMap<String, ClaimAttemptRecord>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ClaimAttemptRecord>?) = size > 4000
+    }
 
-    fun suppressionFor(attemptKey: String): ClaimAttemptSuppression? {
+    @Synchronized fun suppressionFor(attemptKey: String): ClaimAttemptSuppression? {
         val record = attempts[attemptKey] ?: return null
         if (record.terminal) {
             return ClaimAttemptSuppression(
@@ -115,7 +120,7 @@ internal class ClaimAttemptTracker(
         }
     }
 
-    fun recordTerminal(attemptKey: String, message: String? = null) {
+    @Synchronized fun recordTerminal(attemptKey: String, message: String? = null) {
         attempts[attemptKey] = ClaimAttemptRecord(
             terminal = true,
             retryAt = null,
@@ -123,13 +128,13 @@ internal class ClaimAttemptTracker(
         )
     }
 
-    fun recordFailure(attemptKey: String): Instant {
+    @Synchronized fun recordFailure(attemptKey: String): Instant {
         val retryAt = now().plus(failureCooldown)
         attempts[attemptKey] = ClaimAttemptRecord(terminal = false, retryAt = retryAt)
         return retryAt
     }
 
-    fun nextRetryAt(): Instant? {
+    @Synchronized fun nextRetryAt(): Instant? {
         val current = now()
         return attempts.values
             .asSequence()
@@ -139,7 +144,7 @@ internal class ClaimAttemptTracker(
             .minOrNull()
     }
 
-    fun clear() {
+    @Synchronized fun clear() {
         attempts.clear()
     }
 
@@ -161,6 +166,7 @@ internal enum class RuntimeClaimOutcome {
     NetworkFailure,
     UnexpectedResponse,
     TerminalRejection,
+    WaitingForLink,
 }
 
 internal data class RuntimeClaimResult(
@@ -185,12 +191,33 @@ internal class DropClaimHandler(
     private val attemptTracker: ClaimAttemptTracker = ClaimAttemptTracker(),
     private val history: com.nathan.twitchdropsminer.android.data.local.ClaimHistoryStore? = null,
 ) {
+    private val waiting = java.util.Collections.synchronizedSet(linkedSetOf<Pair<String, String>>())
+    @Volatile var paused = false
+        private set
+
+    fun reconcile(account: String, campaigns: List<Campaign>) {
+        try {
+            history?.reconcile(account, campaigns)
+            paused = false
+        } catch (_: Exception) { paused = true }
+        for (campaign in campaigns) {
+            if (campaign.stale || !campaign.accountStateUsable || !campaign.linked || !campaign.linkStatusKnown) continue
+            for (drop in campaign.drops) if (!drop.stale && (drop.isClaimed || drop.canClaim || drop.hasCompletedProgress))
+                waiting.remove(campaign.id to drop.id)
+        }
+    }
+
     fun suppressionFor(
         session: StoredTwitchSession,
         campaign: Campaign,
         drop: CampaignDrop,
     ): ClaimAttemptSuppression? {
-        if (history?.suppressed(session.userId, campaign.id, drop.id) == true) return ClaimAttemptSuppression("Claim recorded; awaiting authoritative inventory reconciliation.", null)
+        if (campaign.id to drop.id in waiting) return ClaimAttemptSuppression("Waiting for a confirmed account link.", null)
+        if (!paused) try {
+            if (history?.suppressed(session.userId, campaign.id, drop.id) == true)
+                return ClaimAttemptSuppression("Claim recorded. Awaiting authoritative inventory reconciliation.", null)
+        } catch (_: Exception) { paused = true }
+        if (paused) return ClaimAttemptSuppression("Claims paused until history is readable.", null)
         val preparation = DropClaimResolver.prepare(session, campaign, drop)
         return when (preparation) {
             is DropClaimPreparation.Ready ->
@@ -243,18 +270,29 @@ internal class DropClaimHandler(
         }
 
         ensureCurrent()
-        history?.begin(session.userId, campaign, drop)
+        try { history?.begin(session.userId, campaign, drop) }
+        catch (_: Exception) {
+            paused = true
+            return RuntimeClaimResult(RuntimeClaimOutcome.Suppressed, campaign, drop, message = "Cannot save claim history. Claims paused.")
+        }
         return try {
             ensureCurrent()
             val twitchResult = twitchApi.claimDrop(session, resolved.claimId)
             ensureCurrent()
             twitchResult.toRuntimeResult(campaign, drop, resolved).also { result ->
-                if (result.outcome in setOf(RuntimeClaimOutcome.TerminalRejection, RuntimeClaimOutcome.MissingIdentifier)) {
-                    ensureCurrent(); history?.rejected(session.userId, campaign.id, drop.id)
+                if (result.outcome == RuntimeClaimOutcome.WaitingForLink) synchronized(waiting) {
+                    waiting.add(campaign.id to drop.id)
+                    if (waiting.size > 2000) waiting.remove(waiting.first())
+                }
+                if (result.outcome in setOf(RuntimeClaimOutcome.WaitingForLink, RuntimeClaimOutcome.TerminalRejection, RuntimeClaimOutcome.MissingIdentifier)) {
+                    ensureCurrent()
+                    try { history?.rejected(session.userId, campaign.id, drop.id) }
+                    catch (_: Exception) { paused = true }
                 }
                 if (result.isTerminalSuccess) {
                     ensureCurrent()
-                    history?.confirm(session.userId, campaign, drop, newlyClaimed = result.shouldCountAsNewClaim)
+                    try { history?.confirm(session.userId, campaign, drop, newlyClaimed = result.shouldCountAsNewClaim) }
+                    catch (_: Exception) { paused = true; throw IllegalStateException("Claim history needs recovery.") }
                 }
             }
         } catch (error: TwitchApiException) {
@@ -283,7 +321,7 @@ internal class DropClaimHandler(
                 campaign = campaign,
                 drop = drop,
                 resolved = resolved,
-                message = error.message ?: "Unexpected claim failure.",
+                message = "Unexpected claim failure. Awaiting inventory confirmation.",
                 retryAt = retryAt,
             )
         }
@@ -291,6 +329,8 @@ internal class DropClaimHandler(
 
     fun clearAttempts() {
         attemptTracker.clear()
+        waiting.clear()
+        paused = false
     }
 
     fun nextRetryAt(): Instant? = attemptTracker.nextRetryAt()
@@ -303,6 +343,7 @@ internal class DropClaimHandler(
         val outcome = when (this.outcome) {
             DropClaimOutcome.Claimed -> RuntimeClaimOutcome.Claimed
             DropClaimOutcome.AlreadyClaimed -> RuntimeClaimOutcome.AlreadyClaimed
+            DropClaimOutcome.WaitingForLink -> RuntimeClaimOutcome.WaitingForLink
             DropClaimOutcome.Ineligible -> RuntimeClaimOutcome.TerminalRejection
             DropClaimOutcome.MissingDropInstanceId -> RuntimeClaimOutcome.MissingIdentifier
             DropClaimOutcome.UnexpectedResponse -> RuntimeClaimOutcome.UnexpectedResponse
@@ -325,6 +366,7 @@ internal class DropClaimHandler(
                 null
             }
 
+            RuntimeClaimOutcome.WaitingForLink -> null
             else -> attemptTracker.recordFailure(resolved.attemptKey)
         }
         return RuntimeClaimResult(

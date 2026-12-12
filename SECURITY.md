@@ -44,8 +44,8 @@ without `.env`; the supplied example changes host publication to `0.0.0.0` for e
 - Replacement login keeps the old encrypted credential until the new session is validated and
   atomically saved. Mining and refresh cannot use it while authorization is active; explicit reset
   still removes it. Closing a pending dashboard web login or expiring a pairing restores the previous
-  saved session. Restoration checks the attempt's generation. An interrupted TV token exchange in
-  the same process requires a fresh code before another rotation.
+  saved session. Restoration checks the attempt's generation. A definite TV deferral or a returned pair is
+  distinguished from an uncertain exchange across process restarts.
 - When Twitch rejects a stored token as invalid, the runtime cancels session work and deletes the
   encrypted credential before exposing the expired state, except an experimental TV session retains
   its encrypted refresh credential for same-account renewal. Explicit reset still deletes it.
@@ -80,9 +80,12 @@ without `.env`; the supplied example changes host publication to `0.0.0.0` for e
   client and expected account before bootstrapping fresh owned SDK state. Only validation HTTP 401
   invalidates login; inconclusive network, integrity, identity, catalog or storage results preserve it.
   The private `/renew` request includes a bounded account ID. Its route retains the 40 KiB body limit
-  and internal Host/header/Origin boundary. Attempt IDs bind status and cleanup to the owned browser.
+  and internal Host/header/Origin boundary. The optional `upgrade` boolean enables only the
+  fixed independent issuance path for an existing retained lease. Attempt IDs bind status and cleanup to the owned browser.
 - Pairing uses a one-use 72-bit code, ten-minute deadline, and five-guess limit. The resulting 256-bit
-  ticket stays only in helper/server memory and binds to the first accepted account. Successful renewal
+  ticket receives its own 20-minute login and capture deadline after pairing. Managed admission
+  allows 16 minutes. Initial verification gets a separate 150-second admission window bound to the
+  attempt. The ticket stays only in helper/server memory and binds to the first accepted account. Successful renewal
   extends its lease by 24 hours; new pairing, reset, and server restart revoke it. A helper exit stops
   renewal but the ticket remains valid until expiry or revocation. Anyone with dashboard access can
   start pairing, so this does not add user authentication to trusted-LAN mode.
@@ -108,7 +111,19 @@ Discord notifications use a separate HTTP client. The only accepted destination 
 channel webhook at `discord.com/api/webhooks/<id>/<token>`. URL modifiers and redirects are
 rejected. A one-shot POST suppresses mentions and sends game, campaign and reward text, optionally
 with a public image on Twitch's static CDN. The HTTP client sends no Twitch credentials, and
-delivery status omits the Discord URL and response body.
+delivery status omits the Discord URL and response body. Opt-in operational alerts carry fixed
+messages without account names, URLs, diagnostics or other session metadata. Only explicit rate
+limits permit bounded webhook retries. Claim and webhook request bodies are one-shot.
+
+Startup and hourly OAuth validation use one session owner. An integrity-only rejection can pause
+browser work and wake renewal after a successful OAuth check. It cannot authorize a claim retry.
+Manual validation shares the existing owner and cooldown. Public timestamps and a cancellation
+generation grant no access to browser tickets or input. Diagnostics use fixed categories and counts
+for upstream errors, including unfamiliar claim statuses. Raw response objects never enter history.
+Missing or unreadable history evidence cannot authorize another claim. Last-known inventory is for
+display only. A future capture time in an otherwise authenticated session blocks use and schedules
+a recheck without moving the file. Authentication tags, structural checks and freshness cutoffs
+continue to apply.
 
 The webhook is an encrypted, owner-only file in the app volume using the session key and distinct
 AES-GCM associated data. The dashboard accepts a replacement through a write-only input. Its
@@ -133,7 +148,11 @@ An authoritative 401 for the old access token wakes the existing TV rotation. Th
 the refresh grant until its replacement is verified or fresh sign-in is required. OAuth request
 bodies are single-use at the HTTP transport layer. A definite 429 or a connection failure before
 the body starts writing can schedule a later attempt. A lost response after writing the grant
-requires reconnection. An interrupted helper upload is reconciled with the accepted revision on
+requires reconnection. The original session, pre-send marker, deferred retry deadline and
+returned candidate are authenticated in one atomic AES-GCM envelope. Only the accepted credential
+can mine. When the marker survives without a pair no automated retry is safe. Verification after a
+restart checks the original account and TV client with the original device, then usable inventory.
+The candidate is never projected into state or logs. An interrupted helper upload is reconciled with the accepted revision on
 its existing pairing ticket.
 Usable partial inventory can pass that check: malformed campaign records remain excluded and cannot
 acquire account state from the public feed. Invalid historical awards supply no claim evidence.
@@ -267,8 +286,11 @@ Its random private `browser_lease` is mutually exclusive with `sdk_cookie` in th
 neither is public. Lease renewal is bound to the original OAuth/client/device and validated account.
 Only the runtime schedules it. Fixed private `/release` and `/revoke` routes separate transfer cleanup
 from disposal: revocation requires the matching lease, and stale transfer IDs cannot close a newer
-browser. Reset, replacement, authoritative expiry and orderly shutdown revoke it and remove the owned
-profile; Stop keeps renewal available. Browser restart requires login again in this mode. Transient
+browser. Failed or cancelled replacements discard only their own attempt. A retained upgrade must
+produce new advancing proof bound to the existing credentials and pass independent identity and
+Drops checks. The JVM saves the new credential before releasing the matching old lease. Reset,
+committed replacement, authoritative expiry and orderly shutdown revoke it and remove the owned
+profile. Stop keeps renewal available. Browser restart requires login again in this mode. Transient
 capture failure preserves credentials and the browser for retry. SDK renewal still creates/removes
 an empty profile each time. In the container, ordinary Chromium runs under its own `xvfb-run -a`
 display with X authentication, TCP disabled, and Xauthority inside the owner-only temporary profile.

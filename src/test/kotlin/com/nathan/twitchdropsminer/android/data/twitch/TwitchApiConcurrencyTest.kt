@@ -69,14 +69,21 @@ class TwitchApiConcurrencyTest {
     }
 
     @Test
-    fun `allowed-channel lookup pages beyond first limit until an eligible stream is found`() = runBlocking {
+    fun `allowed-channel lookup pages beyond first limit until an eligible stream is found`() =
+        searchParticipants(count = 25, live = 23)
+
+    @Test
+    fun `an unsuccessful participant search rotates beyond the first hundred`() =
+        searchParticipants(count = 150, live = 101)
+
+    private fun searchParticipants(count: Int, live: Int) = runBlocking {
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val login = requestedLogin(request)
                 val id = login.removePrefix("channel-")
-                val stream = if (login == "channel-23") {
-                    """{"id":"broadcast-23","viewersCount":1}"""
+                val stream = if (login == "channel-$live") {
+                    """{"id":"broadcast-$live","viewersCount":1}"""
                 } else {
                     "null"
                 }
@@ -99,15 +106,19 @@ class TwitchApiConcurrencyTest {
                 gameName = "Game",
                 linked = true,
                 active = true,
-                allowedChannels = (1..25).map { index ->
+                allowedChannels = (1..count).map { index ->
                     Channel(index.toLong(), "channel-$index", aclBased = true)
                 },
             )
 
+            if (live > 100) {
+                assertTrue(client.fetchEligibleChannels(session(), campaign).isEmpty())
+                assertEquals(100, server.requestCount)
+            }
             val channels = client.fetchEligibleChannels(session(), campaign)
 
-            assertEquals(listOf("channel-23"), channels.map { it.login })
-            assertTrue(server.requestCount <= 25)
+            assertEquals(listOf("channel-$live"), channels.map { it.login })
+            assertTrue(server.requestCount in live..minOf(count, live + 24))
         } finally {
             server.shutdown()
         }

@@ -402,15 +402,19 @@ export async function main(args = process.argv.slice(2)) {
     const origin = dashboardUrl(args[0] || await input.question('Dashboard URL: '));
     const code = (await input.question('Pairing code shown in DockDrops: ')).trim();
     const executable = await browserExecutable(args[1]);
-    const {ticket} = await api(origin,'claim',{code},stop.signal);
+    const {ticket,interactiveSeconds,expiresAt} = await api(origin,'claim',{code},stop.signal);
     if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) throw new HelperError('Unexpected pairing response.');
     input.close();
     profile = await mkdtemp(join(tmpdir(),'dockdrops-login-'));
     await chmod(profile,0o700);
+    const budget = Number.isSafeInteger(interactiveSeconds) ? Math.min(900,interactiveSeconds) : 300;
+    const remaining = Date.parse(expiresAt) - Date.now();
+    const interactiveMs = Math.max(0, Math.min(budget*1000, Number.isFinite(remaining) ? remaining-240000 : budget*1000));
+    console.log(`You have about ${Math.ceil(interactiveMs/60000)} minutes to complete sign-in before capture.`);
     console.log('Sign in to Twitch in the new browser, finish verification, then close all windows of that browser. Your usual browser profile is untouched.');
     interactive = await startBrowser(executable,profile,['https://www.twitch.tv/login']);
     const closed = new Promise(resolve => interactive.once('exit',resolve));
-    await Promise.race([closed, sleep(900000,undefined,{signal:stop.signal}).then(() => { throw new HelperError('Login timed out.'); })]);
+    await Promise.race([closed, sleep(interactiveMs,undefined,{signal:stop.signal}).then(() => { throw new HelperError('Login timed out. Request a new pairing code and try again.'); })]);
     console.log('Verifying Drops access. Keep this helper open for automatic session renewal.');
     await maintainHelperSession({
       collect:() => capture(executable,profile,stop.signal),

@@ -47,9 +47,9 @@ export class BrowserWorker {
   }
   status() {
     const s = this.session;
-    return s ? {id:s.id, state:s.state, sequence:s.sequence, error:s.error || '', ...(s.context ? {context:s.context} : {})} : {state:'idle',sequence:0};
+    return s ? {id:s.id, state:s.state, sequence:s.sequence, error:s.error || '', deadline:s.deadline, ...(s.context ? {context:s.context} : {})} : {state:'idle',sequence:0};
   }
-  async renew(id, context, userId) {
+  async renew(id, context, userId, upgrade = false) {
     if (typeof userId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(userId)) throw Error('Invalid renewal identity');
     if (context?.browser_lease !== undefined) validateLeaseContext(context); else validateSeed(context,Date.now()/1000,false,true);
     if (this.session && !this.session.renewal && !['ready','failed'].includes(this.session.state)) throw Error('Browser busy');
@@ -61,6 +61,24 @@ export class BrowserWorker {
       const retained = this.retained;
       if (!retained || retained.lease !== context.browser_lease || retained.capture.failure || retained.cdp?.closed || !sameIdentity(context,retained.boundContext)) {
         s.error = 'browser_missing'; throw Error('Browser unavailable');
+      }
+      // One bounded independent attempt per six hours, at most three per retained login.
+      // Only the JVM can promote it, then revoke the original lease after encrypted save.
+      const now = Date.now();
+      if (upgrade && context.expires_at > now/1000 + 360 &&
+          now >= (retained.nextUpgrade || 0) && (retained.upgrades || 0) < 3) {
+        retained.nextUpgrade = now + 6*3600000;
+        retained.upgrades = (retained.upgrades || 0) + 1;
+        try {
+          const {browser_lease, ...seed} = context;
+          const cookie = await readSdkCookie(retained.cdp);
+          const result = await this.issue(this.executable,this.browserArgs,{...seed,sdk_cookie:cookie},s.stop.signal,true,userId);
+          if (result.sdk_cookie && sameIdentity(result,context) && result.expires_at > context.expires_at &&
+              result.headers['client-integrity'] !== context.headers['client-integrity']) return result;
+        } catch (error) {
+          s.stop.signal.throwIfAborted();
+          if (error instanceof RenewalOAuthInvalid) throw error;
+        }
       }
       const captured = await retained.capture.wait(s.stop.signal,context.headers['client-integrity']);
       if (!sameIdentity(captured,context) || captured.expires_at <= context.expires_at ||
@@ -77,7 +95,7 @@ export class BrowserWorker {
     });
   }
   async start(id) {
-    await this.cancel();
+    await this.release(this.session?.id);
     const s = {id, state:'starting', stop:new AbortController(), sequence:0, context:null, cdp:null, child:null, profile:null};
     this.session = s;
     s.task = this.run(s).catch(error => {
@@ -98,6 +116,7 @@ export class BrowserWorker {
     await this.release(this.session?.id);
     const s = {id, approval:true, state:'starting', stop:new AbortController(), sequence:0};
     this.session = s;
+    s.deadline = Date.now()+480000;
     const signal = AbortSignal.any([s.stop.signal,AbortSignal.timeout(480000)]);
     s.task = (async () => {
       try {
@@ -126,6 +145,7 @@ export class BrowserWorker {
     s.stop.signal.throwIfAborted();
     s.child = await startBrowser(this.executable,s.profile,[...this.browserArgs,'--remote-debugging-address=127.0.0.1',`--remote-debugging-port=${s.port}`,
       '--disable-dev-shm-usage','--window-size=1100,850','--disable-extensions','about:blank']);
+    s.deadline = Date.now()+480000;
     const signal = AbortSignal.any([s.stop.signal,AbortSignal.timeout(480000)]);
     let target;
     for (let i = 0; i < 200; i++) {
@@ -151,6 +171,7 @@ export class BrowserWorker {
       await sleep(200,undefined,{signal});
     }
     s.state = 'capturing';
+    s.deadline = Date.now()+420000;
     await this.maintainSession(s);
   }
   async maintainSession(s) {
@@ -178,13 +199,18 @@ export class BrowserWorker {
     s.context = context;
     s.sequence++;
     s.stage = 'acceptance';
-    const deadline = Date.now() + 180000;
+    const deadline = s.deadline = Date.now() + 180000;
     while (s.accepted !== s.sequence) {
       if (Date.now() > deadline) throw Error('Server verification timed out');
       await sleep(500,undefined,{signal:s.stop.signal});
     }
     s.state = 'ready';
-    if (s.lease) this.retained = s;
+    if (s.lease) {
+      const previous = this.retained;
+      this.retained = s;
+      s.nextUpgrade = Date.now()+1800000;
+      if (previous && previous !== s) await this.disposeBrowser(previous);
+    }
   }
   async disposeBrowser(s) {
     s.stop.abort(); await this.closeBrowser(s);
@@ -206,7 +232,7 @@ export class BrowserWorker {
   async revoke(lease) {
     const retained = this.retained;
     if (!retained || retained.lease !== lease) return;
-    if (this.session?.approval) {
+    if (this.session !== retained) {
       this.retained = null;
       await this.disposeBrowser(retained);
       return;
@@ -224,7 +250,7 @@ export class BrowserWorker {
       s.stop.abort(); await s.task; s.context = null;
       if (this.session === s) this.session = null;
     }
-    if (id && s?.approval) return;
+    if (id && this.retained !== s) return;
     const retained = this.retained; this.retained = null;
     if (retained) await this.disposeBrowser(retained);
   }
@@ -289,10 +315,13 @@ export function createWorkerServer(worker = new BrowserWorker(), port = 8091) {
       for await (const chunk of req) { size += chunk.length; if (size > (req.url === '/renew' ? 40*1024 : 4096)) throw Error('Too large'); chunks.push(chunk); }
       const body = JSON.parse(Buffer.concat(chunks).toString());
       if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/.test(body.id)) throw Error('Invalid id');
-      if (req.url !== '/input' && Object.keys(body).some(k => !['id',...(req.url === '/accepted' ? ['sequence'] : []),...(req.url === '/renew' ? ['context','user_id'] : []),...(req.url === '/revoke' ? ['lease'] : [])].includes(k))) throw Error('Invalid fields');
+      if (req.url !== '/input' && Object.keys(body).some(k => !['id',...(req.url === '/accepted' ? ['sequence'] : []),...(req.url === '/renew' ? ['context','user_id','upgrade'] : []),...(req.url === '/revoke' ? ['lease'] : [])].includes(k))) throw Error('Invalid fields');
       if (req.url === '/start') await worker.start(body.id);
       if (req.url === '/activate') await worker.activate(body.id);
-      if (req.url === '/renew') await worker.renew(body.id,body.context,body.user_id);
+      if (req.url === '/renew') {
+        if (body.upgrade !== undefined && typeof body.upgrade !== 'boolean') throw Error('Invalid upgrade');
+        await worker.renew(body.id,body.context,body.user_id,body.upgrade);
+      }
       if (req.url === '/cancel') await worker.cancel(body.id);
       if (req.url === '/release') await worker.release(body.id);
       if (req.url === '/revoke') { if (!LEASE.test(body.lease)) throw Error('Invalid lease'); await worker.revoke(body.lease); }

@@ -34,6 +34,9 @@ data class AppSettings(
     // Kept for compatibility with the optional backend/debug helpers and older tests.
     val pollIntervalSeconds: Int = DefaultWatchIntervalSeconds,
     val monitorInForeground: Boolean = true,
+    val deadlineAware: Boolean = false,
+    val operationalAlerts: Boolean = false,
+    val upgradeRetainedBrowser: Boolean = false,
     val preferFollowedChannels: Boolean = false,
 ) {
     val normalizedBackendUrl: String
@@ -93,7 +96,7 @@ data class AppSettings(
             .take(MaxExcludedCampaignIds)
             .toSet()
         return copy(
-            allowedRewardTypes = allowedRewardTypes.map { it.trim().uppercase(java.util.Locale.ROOT) }.filter { it.isNotBlank() && it.length <= 80 }.take(100).toSet(),
+            allowedRewardTypes = allowedRewardTypes.map { it.trim().uppercase(java.util.Locale.ROOT) }.filter { it.isNotBlank() && it.length <= 80 }.distinct().take(100).toSet(),
             excludedRewardNames = excludedRewardNames.map(String::trim).filter { it.isNotBlank() && it.length <= 200 }.distinctBy(String::lowercase).take(100),
             backendUrl = normalizedBackendUrl,
             watchIntervalSeconds = normalizedWatchInterval,

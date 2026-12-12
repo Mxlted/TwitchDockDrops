@@ -128,7 +128,7 @@ class BrowserRenewalRuntimeTest {
         } finally { runtime.stopMiningAndJoin(shutdown = true) }
     }
 
-    @Test fun `restored retained lease is revoked before renewal is due on shutdown reset or replacement`() = runBlocking {
+    @Test fun `restored retained lease is revoked before renewal is due on shutdown or reset but retained through pending replacement`() = runBlocking {
         val lease = "12345678-1234-1234-1234-123456789abc"
         for (action in listOf("shutdown", "reset", "replace")) {
             val retained = BrowserSessionContext.parse(JsonObject(context(true).toJson() - "sdk_cookie" +
@@ -148,7 +148,7 @@ class BrowserRenewalRuntimeTest {
                     "reset" -> runtime.resetSessionAndJoin()
                     else -> runtime.startManagedBrowserAuthentication()
                 }
-                assertEquals(listOf(lease), revoked, action)
+                assertEquals(if (action == "replace") emptyList() else listOf(lease), revoked, action)
                 if (action == "reset") assertNull(store.twitchSession())
                 else assertContentEquals(original, Files.readAllBytes(directory.resolve("session.enc")), action)
             } finally { runtime.stopMiningAndJoin(shutdown = true) }
@@ -156,7 +156,7 @@ class BrowserRenewalRuntimeTest {
         }
     }
 
-    @Test fun `normal renewal waits for the five minute lead while proof is still usable`() = runBlocking {
+    @Test fun `normal renewal waits for the adaptive lead while proof is still usable`() = runBlocking {
         val time = Instant.now().epochSecond
         val before = BrowserSessionContext.parse(JsonObject(context().toJson() + mapOf(
             "captured_at" to JsonPrimitive(time - 1000),
@@ -165,7 +165,8 @@ class BrowserRenewalRuntimeTest {
         )))
         // This clock positions the existing scheduler one second before its lead deadline.
         // It is synthetic scheduling evidence, not an unattended Twitch expiry observation.
-        val clock = { before.expiresAt.minusSeconds(301) }
+        val began = System.nanoTime()
+        val clock = { before.renewAt().minusSeconds(1).plusNanos(System.nanoTime()-began) }
         val store = store().also { it.saveTwitchSession(session(before)) }
         val issued = CompletableDeferred<Unit>()
         val runtime = runtime(store, RenewalFixtureApi(), clock = clock) { previous, account ->
@@ -320,7 +321,7 @@ class BrowserRenewalRuntimeTest {
         )
         for (catalog in catalogReplies) MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("""{"client_id":"$TwitchWebClientId","user_id":"12345"}"""))
-            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{}}}}"""))
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{"dropCampaignsInProgress":[]}}}}"""))
             server.enqueue(MockResponse().setBody(catalog)); server.start()
             val store = store().also { it.saveTwitchSession(session()) }
             val original = Files.readAllBytes(directory.resolve("session.enc"))

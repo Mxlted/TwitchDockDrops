@@ -190,8 +190,8 @@ internal fun retainTvInventory(previous: List<Campaign>, loaded: CampaignInvento
     }.map { campaign -> campaign.copy(
         linked = false, linkStatusKnown = false,
         tvSource = TvCampaignSource.Retained,
-        accountStateUsable = campaign.accountStateUsable && campaign.id !in loaded.rejectedAccountIds,
-        drops = campaign.drops.map { it.copy(canClaim = false, claimId = null,
+        accountStateUsable = false, stale = true,
+        drops = campaign.drops.map { it.copy(stale = true, canClaim = false, claimId = null,
             progressKnown = it.isClaimed, claimEvidenceKnown = it.isClaimed,
             eligibleByFilter = it.eligibleByFilter && campaign.id !in loaded.rejectedAccountIds) },
     ) }

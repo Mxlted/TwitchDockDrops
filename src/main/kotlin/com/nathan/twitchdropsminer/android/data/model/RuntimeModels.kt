@@ -15,9 +15,27 @@ enum class RuntimePhase {
     Claiming,
     Error,
 }
+data class SessionHealth(
+    val renewalMode: String = "none",
+    val restartCapable: Boolean = false,
+    val validatedAt: Instant? = null,
+    val renewedAt: Instant? = null,
+    val oauthExpiresAt: Instant? = null,
+    val proofExpiresAt: Instant? = null,
+    val nextValidationAt: Instant? = null,
+    val nextRenewalAt: Instant? = null,
+    val validationIssue: String? = null,
+    val renewing: Boolean = false,
+)
+
 data class RuntimeSnapshot(
     val phase: RuntimePhase = RuntimePhase.Stopped,
     val account: LoginSession = LoginSession(),
+    val loginAttempt: Long? = null,
+    val health: SessionHealth = SessionHealth(),
+    val miningRequested: Boolean = false,
+    val claimRevision: Long = 0,
+    val claimIssue: String? = null,
     val currentTask: String = "Not connected",
     val progressSummary: String = "No campaign data",
     val lastUpdate: Instant? = null,
@@ -48,7 +66,7 @@ data class RuntimeSnapshot(
         get() = miningActive
 
     val activeCampaignCount: Int
-        get() = campaigns.count { it.active }
+        get() = Instant.now().let { now -> campaigns.count { it.isActiveAt(now) } }
 
     val watchingChannel: Channel?
         get() = currentChannel ?: channels.firstOrNull { it.watching }

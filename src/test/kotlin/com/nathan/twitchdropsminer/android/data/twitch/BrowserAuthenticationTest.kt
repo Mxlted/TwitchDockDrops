@@ -51,7 +51,7 @@ class BrowserAuthenticationTest {
         MockWebServer().use { server ->
             server.start()
             server.enqueue(MockResponse().setBody("""{"client_id":"$TwitchWebClientId","user_id":"12345","login":"cozy_collector"}"""))
-            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{}}}}"""))
+            server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"inventory":{"dropCampaignsInProgress":[]}}}}"""))
             server.enqueue(MockResponse().setBody("""{"data":{"currentUser":{"dropCampaigns":[]}}}"""))
             val session = client(server).validateBrowserContext(BrowserSessionContext.parse(context()))
             assertEquals("12345", session.userId)

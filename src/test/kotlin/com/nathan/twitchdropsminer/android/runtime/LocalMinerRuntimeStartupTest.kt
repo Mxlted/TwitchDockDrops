@@ -89,10 +89,10 @@ class LocalMinerRuntimeStartupTest {
             runtime.snapshot.first { snapshot -> snapshot.currentTask == "Inventory refreshed" }
         }
         assertEquals(LoginState.LoggedIn, refreshed.account.state)
-        assertEquals("cached_account", refreshed.account.username)
+        withTimeout(2000) { runtime.snapshot.first { it.account.username == "cozy_collector" } }
         assertEquals(listOf("campaign-1"), refreshed.campaigns.map(Campaign::id))
         assertFalse(refreshed.miningActive)
-        assertNull(withTimeoutOrNull(100) { twitchApi.validationRequest.await() })
+        assertEquals(storedSession.accessToken, withTimeout(2000) { twitchApi.validationRequest.await() })
     }
 
     @Test

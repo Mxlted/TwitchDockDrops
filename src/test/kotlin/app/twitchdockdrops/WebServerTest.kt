@@ -27,6 +27,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.assertNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
@@ -129,7 +130,10 @@ class WebServerTest {
         val ticket = execute("/api/auth/browser/claim","POST","""{"code":"$code"}""").use {
             assertEquals(200,it.code)
             assertEquals("no-store",it.header("Cache-Control"))
-            Json.parseToJsonElement(it.body!!.string()).jsonObject["ticket"]!!.jsonPrimitive.content
+            val receipt = Json.parseToJsonElement(it.body!!.string()).jsonObject
+            assertEquals("900", receipt.getValue("interactiveSeconds").jsonPrimitive.content)
+            assertTrue(java.time.Instant.parse(receipt.getValue("expiresAt").jsonPrimitive.content) > java.time.Instant.now().plusSeconds(1100))
+            receipt.getValue("ticket").jsonPrimitive.content
         }
         execute("/api/auth/browser/claim","POST","""{"code":"$code"}""").use { assertError(it,400) }
         execute("/api/state").use { assertFalse(it.body!!.string().contains(ticket)) }
@@ -283,7 +287,8 @@ class WebServerTest {
         execute(
             "/api/settings",
             method = "PUT",
-            body = """{"watchIntervalSeconds":21,"fallbackToOtherGames":true,"preferFollowedChannels":true}""",
+            body = """{"watchIntervalSeconds":21,"fallbackToOtherGames":true,"preferFollowedChannels":true,
+                "deadlineAware":true,"operationalAlerts":true,"upgradeRetainedBrowser":true}""",
         ).use { response ->
             assertEquals(200, response.code)
             assertEquals("{\"ok\":true}", response.body!!.string())
@@ -293,6 +298,7 @@ class WebServerTest {
         assertEquals(21, restarted.watchIntervalSeconds)
         assertTrue(restarted.fallbackToOtherGames)
         assertTrue(restarted.preferFollowedChannels)
+        assertTrue(restarted.deadlineAware && restarted.operationalAlerts && restarted.upgradeRetainedBrowser)
     }
 
     @Test
@@ -412,6 +418,32 @@ class WebServerTest {
             listOf("Saved Gap Game"),
             SettingsRepository(directory).settings.value.selectedGamePriority,
         )
+    }
+
+    @Test fun `session actions require same-origin strict input and respect stale cancellation`() = runBlocking {
+        for (path in listOf("/api/auth/check", "/api/auth/cancel")) {
+            execute(path, "POST", "{}", origin = null).use { assertError(it, 403) }
+            execute(path, "POST", """{"unknown":true}""").use { assertError(it, 400) }
+            execute(path).use { assertError(it, 405) }
+        }
+        execute("/api/auth/check", "POST", "{}").use { assertError(it, 429) }
+        runtime.startBrowserAuthentication()
+        val attempt = withTimeout(3000) { runtime.snapshot.first { it.loginAttempt != null } }.loginAttempt!!
+        execute("/api/auth/cancel", "POST", """{"attempt":${attempt + 1}}""").use { assertEquals(202, it.code) }
+        runtime.stopMiningAndJoin()
+        assertEquals(attempt, runtime.snapshot.value.loginAttempt)
+        execute("/api/auth/cancel", "POST", """{"attempt":$attempt}""").use { assertEquals(202, it.code) }
+        withTimeout(3000) { runtime.snapshot.first { it.loginAttempt == null } }
+        assertNull(runtime.snapshot.value.account.oauthCode)
+    }
+
+    @Test fun `exclusion overflow is explicit and preserves the old file`() = runBlocking {
+        val ids = (1..500).map { "campaign-$it" }.toSet()
+        settings.update { it.copy(excludedCampaignIds = ids) }
+        execute("/api/campaigns/exclusion", "POST", """{"campaignIds":["new"],"excluded":true}""").use {
+            assertError(it, 409)
+        }
+        assertEquals(ids, SettingsRepository(directory).settings.value.excludedCampaignIds)
     }
 
     @Test

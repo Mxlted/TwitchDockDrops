@@ -229,3 +229,39 @@ test('worker requires internal header, refuses all browser Origins, bounds bodie
     assert.equal(starts,1);
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });
+
+test('cancelling a replacement does not revoke a previously accepted browser',async () => {
+  const {worker,context} = await retainedLogin();
+  worker.run = async () => {};
+  await worker.start('replacement');
+  await worker.cancel('replacement');
+  assert.equal(worker.retained.lease,context.browser_lease);
+  await worker.cancel();
+});
+
+test('upgrade is optional, independently issued, bounded and retains the old lease until commit', async () => {
+  const {worker,context,closes} = await retainedLogin({hasCookie:true});
+  const next = seed => ({...seed,expires_at:seed.expires_at+600,headers:{...seed.headers,'client-integrity':'renewed'}});
+  worker.retained.capture.wait = async () => next(context);
+  let attempts = 0;
+  worker.issue = async (_exe,_args,seed,_signal,initial,user) => {
+    attempts++;
+    assert.equal(initial,true);
+    assert.equal(user,"123");
+    assert.equal(seed.browser_lease,undefined);
+    assert.ok(seed.sdk_cookie);
+    return next(seed);
+  };
+  worker.retained.nextUpgrade = 0;
+  for (const [id,enabled,upgraded] of [['off',false,false],['on',true,true],['cooldown',true,false]]) {
+    await worker.renew(id,context,'123',enabled);
+    await worker.session.task;
+    assert.equal(!!worker.status().context.sdk_cookie,upgraded);
+    await worker.release(id);
+    assert.equal(closes(),0);
+    assert.equal(worker.retained.lease,context.browser_lease);
+  }
+  assert.equal(attempts,1);
+  await worker.revoke(context.browser_lease);
+  assert.equal(closes(),1);
+});

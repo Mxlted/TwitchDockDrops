@@ -38,9 +38,22 @@ class SettingsRepository(dataDirectory: Path) {
     val loadStatus: PersistenceStatus = initialLoad.status
 
     suspend fun update(transform: (AppSettings) -> AppSettings) = mutex.withLock {
-        val updated = transform(mutableSettings.value).normalized()
+        val proposed = transform(mutableSettings.value)
+        fun validate(values: Collection<String>, max: Int, length: Int, label: String) {
+            val entries = values.map(String::trim).filter(String::isNotEmpty).distinctBy(String::lowercase)
+            if (entries.size > max) throw SettingsLimitException("Save at most $max $label. Remove an entry first.")
+            if (entries.any { it.length > length }) throw SettingsLimitException("Each entry in $label must fit within $length characters.")
+        }
+        validate(proposed.excludedCampaignIds, 500, 256, "campaign exclusions")
+        validate(proposed.selectedGamePriority.ifEmpty { proposed.selectedGames.toList() }, 500, 200, "game priorities")
+        validate(proposed.allowedRewardTypes.map { it.uppercase() }, 100, 80, "reward types")
+        validate(proposed.excludedRewardNames, 100, 200, "reward names")
+        val updated = proposed.normalized()
+        val encoded = encode(updated)
+        if (encoded.toByteArray(Charsets.UTF_8).size > MaxSettingsBytes)
+            throw SettingsLimitException("Settings exceed 512 KiB. Shorten the saved lists and try again.")
         withContext(Dispatchers.IO) {
-            AtomicFiles.writeString(settingsFile, encode(updated), ownerOnly = true)
+            AtomicFiles.writeString(settingsFile, encoded, ownerOnly = true)
         }
         mutableSettings.value = updated
     }
@@ -135,6 +148,9 @@ class SettingsRepository(dataDirectory: Path) {
                 runInForeground = root.boolean("runInForeground", true),
                 keepActiveScreenMode = root.boolean("keepActiveScreenMode", false),
                 fallbackToOtherGames = root.boolean("fallbackToOtherGames", true),
+                deadlineAware = root.boolean("deadlineAware", false),
+                operationalAlerts = root.boolean("operationalAlerts", false),
+                upgradeRetainedBrowser = root.boolean("upgradeRetainedBrowser", false),
                 preferFollowedChannels = root.boolean("preferFollowedChannels", false),
                 autoModePriorityOrder = root.stringList("autoModePriorityOrder")
                     .mapNotNull(AutoModePriority::fromStorageKey),
@@ -205,6 +221,9 @@ class SettingsRepository(dataDirectory: Path) {
             put("runInForeground", settings.runInForeground)
             put("keepActiveScreenMode", settings.keepActiveScreenMode)
             put("fallbackToOtherGames", settings.fallbackToOtherGames)
+            put("deadlineAware", settings.deadlineAware)
+            put("operationalAlerts", settings.operationalAlerts)
+            put("upgradeRetainedBrowser", settings.upgradeRetainedBrowser)
             put("preferFollowedChannels", settings.preferFollowedChannels)
             put("autoModePriorityOrder", settings.autoModePriorityOrder.map { it.storageKey }.toJsonArray())
             put("excludedCampaignIds", settings.excludedCampaignIds.sorted().toJsonArray())
@@ -217,6 +236,8 @@ class SettingsRepository(dataDirectory: Path) {
         },
     )
 }
+
+class SettingsLimitException(message: String) : IllegalArgumentException(message)
 
 private const val MaxSettingsBytes = 512L * 1_024L
 

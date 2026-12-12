@@ -11,6 +11,11 @@ import java.nio.file.Files
 import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import okhttp3.OkHttpClient
 
 fun main() {
@@ -37,7 +42,7 @@ fun main() {
         twitchEvents = com.nathan.twitchdropsminer.android.data.twitch.TwitchEvents(httpClient),
         tvAuthenticationApi = TwitchApiClient(httpClient, deviceClientId = com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId),
         networkStatusProvider = networkStatusProvider,
-        browserRenewal = browserRenewal?.let { client -> { context, userId -> client.renew(context, userId) } },
+        browserRenewal = browserRenewal?.let { client -> { context, userId -> client.renew(context, userId, settingsRepository.settings.value.upgradeRetainedBrowser) } },
         browserLeaseRevoke = browserRenewal?.let { client -> { lease -> client.revoke(lease) } },
         onDropClaimed = discord::claimed,
     )
@@ -64,11 +69,18 @@ fun main() {
         settingsRepository = settingsRepository,
         logRepository = logRepository,
     )
+    val alerts = CoroutineScope(Dispatchers.Default).launch {
+        while (isActive) {
+            discord.observe(runtime.snapshot.value, settingsRepository.settings.value.operationalAlerts)
+            delay(15_000)
+        }
+    }
     webServer.start()
     println("Twitch Dock Drops ${environment.listenHost}:${environment.port} ready")
 
     Runtime.getRuntime().addShutdownHook(
         Thread {
+            alerts.cancel()
             dashboardLogin?.close()
             runBlocking { runtime.stopMiningAndJoin(shutdown = true) }
             browserRenewal?.close()

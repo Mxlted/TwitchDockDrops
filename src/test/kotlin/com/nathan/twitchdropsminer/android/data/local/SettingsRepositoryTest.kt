@@ -140,10 +140,17 @@ class SettingsRepositoryTest {
         val repository = SettingsRepository(directory)
         repository.update { current ->
             current.copy(
-                selectedGamePriority = (1..700).map { index -> "Game $index" },
-                excludedCampaignIds = (1..700).map { index -> "campaign-$index" }.toSet(),
+                selectedGamePriority = (1..500).map { index -> "Game $index" },
+                excludedCampaignIds = (1..500).map { index -> "campaign-$index" }.toSet(),
             )
         }
+        assertFailsWith<SettingsLimitException> {
+            repository.update { it.copy(selectedGamePriority = it.selectedGamePriority + "Overflow") }
+        }
+        assertFailsWith<SettingsLimitException> {
+            repository.update { it.copy(excludedRewardNames = (1..101).map(Int::toString)) }
+        }
+        repository.setCampaignExclusion(listOf("CAMPAIGN-500"), true)
 
         val restarted = SettingsRepository(directory).settings.value
         assertEquals(500, restarted.selectedGamePriority.size)

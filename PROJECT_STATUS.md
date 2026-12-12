@@ -3,6 +3,75 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Unattended operation and recovery · 2026-12-12
+
+All 16 temporary JVM diagnostics reproduced on the reviewed baseline `99e360e` using synthetic data.
+The new `ReliabilityRegressionTest` suite reverses those expectations and adds seven related cases.
+Dashboard race tests are in `src/test/js/app.test.cjs`.
+
+### Findings
+
+- [x] 01. A single browser renewal job handles adaptive lead time, verified early integrity rejection,
+  backoff, verification failures with a fresh candidate and guarded persistence.
+- [x] 02. Startup, hourly and manual validation share a schedule even while stopped. Credible expiry,
+  sleep, temporary outages and clock rollback have regression coverage.
+- [x] 03. Encrypted TV exchange markers and returned pairs survive restart. An uncertain send without
+  a saved candidate requires a new code. Definite deferrals can retry.
+- [x] 04. Denial, expiry, cancellation or failed login restores the previous account and latest intent.
+  A pending replacement preserves the retained browser. Stop remains available during recovery.
+- [x] 05. A one-shot claim cannot follow up automatically on a 503 with `Retry-After: 0`.
+  Uncertain outcomes remain pending for inventory reconciliation.
+- [x] 06. Same-account renewal preserves known unlinking. New linked opportunities can release
+  `ACCOUNT_NOT_CONNECTED` independently of terminal rejections.
+- [x] 07. Malformed collections fail safely. Last-known campaign and drop records are display-only.
+- [x] 08. Ordered Start and Stop survive queue contention. Admission failure is visible.
+- [x] 09. A simulated 12-minute stall with minute refreshes triggers one configuration recovery
+  and then a channel switch. Missing progress remains unknown.
+- [x] 10. Upstream errors use controlled categories. Unknown claim statuses and nested diagnostic
+  markers stay out of public state.
+- [x] 11. Pairing, interaction, capture and verification have separate attempt-bound deadlines.
+- [x] 12. Future capture times block use while preserving authenticated bytes for another check.
+- [x] 13. Damaged history pauses claims while independent inventory and mining can continue.
+- [x] 14. Stale polls, failures, event streams and previous-account history cannot overwrite live state.
+- [x] 15. Local time boundaries update flags, counts and the queue without Twitch requests.
+- [x] 16. Merged list limits and exact encoded size are checked before replacing settings.
+
+### Features
+
+- [x] Session health, a rate-limited check action and optional Discord incident and recovery alerts.
+  Definite Discord throttling pauses queued deliveries. Ambiguous responses are never replayed.
+- [x] Opt-in, bounded retained-browser upgrades release the original lease after verified persistence.
+- [x] Optional deadline order within existing priorities. Up next estimates eligible watch time,
+  shared prerequisites and time to spare. Open Reward Campaigns stay display-only.
+- [x] Bounded rotating coverage finds the sole eligible participant at position 101 of 150.
+- [x] Claim history follows committed revisions and separates pending records from confirmed rewards.
+
+### Verification and limits
+
+Gradle 9.5.1 on JDK 21 completed `clean test installDist` with **377 passing JVM tests** across
+35 suites and no skips. Node passed **79 tests**. Two POSIX process-group cleanup tests were skipped
+on Windows. All six changed scripts and test scripts passed `node --check`. Root and copied base
+and browser-merged Compose configurations passed quiet validation. All **112 files** in the upload
+bundle matched their tracked working sources by SHA-256. The untracked independent reference
+remained untouched and was excluded from the Docker build context.
+
+The app and browser images built from the upload folder. The Linux app build ran the Dockerfile's
+clean JVM test and distribution tasks successfully. Both containers ran under their non-root users
+with read-only roots and zero restarts. The existing app health check passed before and after the
+browser started. The isolated check used no external network or published ports and a disposable
+anonymous volume. The verification containers and volume were removed.
+
+The preferred unattended method is dashboard sign-in with verified restart-capable renewal. A lost
+TV reply before the checkpoint, revoked OAuth, a closed helper or retained browser and Twitch
+challenges can still require sign-in. Operational alert state and the delivery queue are in memory.
+Remote delivery cannot be guaranteed exactly once.
+
+Operator checks remain for desktop, tablet and mobile in both themes, focus and scroll stability,
+Finish sign-in, cancellation, replacement, natural renewal, restart recovery, Stop through renewal,
+earning, failover, link transitions, claims, Discord delivery and any helper or TV flows in use.
+No real credentials, production webhooks, remote deployment, manual UI exercise, Playwright,
+offline Chromium capture or endurance testing were used for this update.
+
 ## Discord claim alerts and dashboard sign-in choices - 2026-11-28
 
 Settings supports saving, testing, replacing and removing an encrypted Discord channel webhook.

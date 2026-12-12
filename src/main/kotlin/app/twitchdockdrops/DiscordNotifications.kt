@@ -32,6 +32,7 @@ class DiscordNotifications(
     private var generation = 0L
     private var activeCall: Call? = null
     private var cooldownUntil = 0L
+    private var incidents = OperationalAlerts()
     private var lastTest: Long? = null
     @Volatile var status = DiscordStatus()
         private set
@@ -53,6 +54,7 @@ class DiscordNotifications(
         generation++
         activeCall?.cancel()
         sender.queue.clear()
+        incidents = OperationalAlerts()
         cooldownUntil = 0L
         lastTest = null
         destination = url
@@ -90,9 +92,23 @@ class DiscordNotifications(
         enqueue(embed, test = false)
     }
 
+    @Synchronized internal fun observe(snapshot: com.nathan.twitchdropsminer.android.data.model.RuntimeSnapshot, enabled: Boolean) {
+        if (!enabled || destination == null) {
+            incidents = OperationalAlerts()
+            return
+        }
+        incidents.observe(snapshot, java.time.Instant.now()) { event ->
+            enqueue(buildJsonObject {
+                put("title", event.title)
+                put("description", event.text)
+                put("color", 0x9146ff)
+            }, test = false)
+        }
+    }
+
     private fun enqueue(embed: JsonObject, test: Boolean): Boolean {
         val owner = generation
-        if (cooldownUntil != 0L && System.nanoTime() < cooldownUntil) return false
+        if (test && cooldownUntil != 0L && System.nanoTime() < cooldownUntil) return false
         return try {
             sender.execute { deliver(owner, embed, test) }
             if (test) status = status.copy(delivery = DiscordDelivery.TESTING)
@@ -104,9 +120,26 @@ class DiscordNotifications(
     }
 
     private fun deliver(owner: Long, embed: JsonObject, test: Boolean) {
+        // Only a definite rate-limit rejection is safe to retry. A lost reply may mean delivery.
+        repeat(3) {
+            while (true) {
+                val remaining = synchronized(this) {
+                    if (owner != generation) return
+                    if (cooldownUntil == 0L) 0L else cooldownUntil - System.nanoTime()
+                }
+                if (remaining <= 0L) break
+                try { TimeUnit.NANOSECONDS.sleep(remaining.coerceAtMost(TimeUnit.SECONDS.toNanos(1))) }
+                catch (_: InterruptedException) { return }
+            }
+            if (!attempt(owner, embed, test)) return
+        }
+        synchronized(this) { if (owner == generation) status = status.copy(delivery = DiscordDelivery.FAILED) }
+    }
+
+    private fun attempt(owner: Long, embed: JsonObject, test: Boolean): Boolean {
         val call = synchronized(this) {
-            val target = destination ?: return
-            if (owner != generation || (cooldownUntil != 0L && System.nanoTime() < cooldownUntil)) return
+            val target = destination ?: return false
+            if (owner != generation) return false
             val json = buildJsonObject {
                 putJsonArray("embeds") { add(embed) }
                 putJsonObject("allowed_mentions") { putJsonArray("parse") {} }
@@ -125,6 +158,12 @@ class DiscordNotifications(
                     response.isSuccessful -> if (test) DiscordDelivery.TEST_SENT else DiscordDelivery.SENT
                     response.code == 429 -> {
                         val seconds = response.header("Retry-After")?.toDoubleOrNull()?.takeIf(Double::isFinite)
+                            ?: runCatching {
+                                val text = response.body?.byteStream()?.readNBytes(4097) ?: return@runCatching null
+                                require(text.size <= 4096)
+                                Json.parseToJsonElement(text.decodeToString()).jsonObject["retry_after"]
+                                    ?.jsonPrimitive?.doubleOrNull?.takeIf(Double::isFinite)
+                            }.getOrNull()
                         retryAfter = seconds?.let { kotlin.math.ceil(it).toLong().coerceIn(1, 86400) } ?: 60
                         DiscordDelivery.LIMITED
                     }
@@ -139,6 +178,7 @@ class DiscordNotifications(
                 status = status.copy(delivery = outcome)
             }
         }
+        return retryAfter > 0
     }
 
     @Synchronized override fun close() {

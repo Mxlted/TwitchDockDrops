@@ -35,6 +35,47 @@ class DiscordNotificationsTest {
         while (service.status.delivery != state) delay(10)
     }
 
+    @Test fun `operational alerts require sustained interruption and verified recovery`() {
+        val policy = OperationalAlerts()
+        val sent = mutableListOf<OperationalAlert>()
+        val normal = RuntimeSnapshot(account = LoginSession(LoginState.LoggedIn, "Connected"),
+            health = SessionHealth(validatedAt = Instant.EPOCH), miningRequested = true)
+        fun step(at: Long, state: RuntimeSnapshot) = policy.observe(state, Instant.ofEpochSecond(at)) { sent.add(it) }
+        step(0, normal)
+        step(1799, normal)
+        assertTrue(sent.isEmpty())
+        step(1800, normal)
+        step(1801, normal)
+        step(1810, normal.copy(phase = RuntimePhase.Watching, currentChannel = Channel(123L, "Fixture")))
+        val expired = normal.copy(account = LoginSession(LoginState.Expired, "Needs login"))
+        step(1900, expired)
+        step(1910, expired)
+        step(1920, normal.copy(health = SessionHealth()))
+        step(1930, normal)
+        step(1940, expired)
+        assertEquals(listOf(OperationalAlert.Interrupted, OperationalAlert.Watching,
+            OperationalAlert.Login, OperationalAlert.Connected), sent)
+    }
+
+    @Test fun `429 cooldown preserves queued claims but an ambiguous response is never retried`() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setResponseCode(429).setBody("""{"retry_after":0.01}"""))
+            server.enqueue(MockResponse().setResponseCode(204))
+            server.enqueue(MockResponse().setResponseCode(503).addHeader("Retry-After", "0"))
+            DiscordNotifications(store(), localClient(server)).use { service ->
+                service.configure(url)
+                service.claimed(campaign, drop)
+                awaitDelivery(service, DiscordDelivery.LIMITED)
+                service.claimed(campaign, drop.copy(name = "Second"))
+                awaitDelivery(service, DiscordDelivery.FAILED)
+                assertEquals(3, server.requestCount)
+                assertEquals(server.takeRequest().body.readUtf8(), server.takeRequest().body.readUtf8())
+                assertContains(server.takeRequest().body.readUtf8(), "Second")
+            }
+        }
+    }
+
     @Test fun `only canonical Discord channel webhooks are accepted`() {
         assertTrue(DiscordNotifications.validUrl(url))
         for (bad in listOf("http://", "https://user@", "https://127.0.0.1/", "https://discord.com:444/",

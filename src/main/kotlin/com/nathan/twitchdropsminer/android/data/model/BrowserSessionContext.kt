@@ -46,7 +46,7 @@ class BrowserSessionContext private constructor(
                 }
                 val captured = Instant.ofEpochSecond(seconds("captured_at"))
                 val expires = Instant.ofEpochSecond(seconds("expires_at"))
-                require(captured.epochSecond > 0 && captured <= now.plusSeconds(60))
+                require(captured.epochSecond > 0)
                 require(expires > captured && expires <= captured.plusSeconds(86400))
                 fun text(item: JsonElement?): String {
                     val primitive = item as? JsonPrimitive ?: error("shape")
@@ -67,13 +67,17 @@ class BrowserSessionContext private constructor(
                     require(id.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")))
                 } }
                 require(cookie == null || lease == null)
+                if (captured > now.plusSeconds(60)) throw SessionClockSkew()
                 return BrowserSessionContext(captured, expires, agent, headers, cookie, lease)
-            } catch (_: Exception) {
+            } catch (skew: SessionClockSkew) { throw skew }
+            catch (_: Exception) {
                 throw IllegalArgumentException("Invalid browser session context.")
             }
         }
     }
 }
+
+class SessionClockSkew : IllegalArgumentException("Check the system clock before using this browser session.")
 
 enum class BrowserRenewalNotice(val message: String, val reconnect: Boolean = false) {
     Waiting("Waiting for Docker to renew Twitch browser access."),

@@ -50,8 +50,10 @@ expiry, or newer refresh. Twitch side effects that completed remotely cannot be 
 Only one mining loop, authentication attempt, and standalone inventory refresh can be authoritative
 at a time. Repeated start commands are idempotent. Refresh commands received while mining are
 coalesced into the mining loop instead of creating a competing inventory job. The command channel is
-bounded and coalesces queued idempotent lifecycle requests. User Start/Stop commands persist runtime
-intent inside that serialized command flow before idempotency checks; session reset clears the intent,
+bounded at 32. Refreshes and event hints can coalesce. Explicit Start and Stop remain FIFO, with
+idempotent execution and an HTTP 503 when the queue cannot accept a request. The dashboard serializes
+its own clicks and only combines adjacent duplicates. Automatic resumes consult the latest intent.
+User commands persist changed intent inside the serialized flow. Session reset clears the intent,
 while preference reset preserves it. Intent persistence is best-effort: a storage failure emits a safe
 warning but never prevents the requested Start or Stop lifecycle transition. Device authorization parses
 `authorization_pending`, increases its polling interval for `slow_down`, surfaces `access_denied` and
@@ -63,8 +65,15 @@ prepared or a still-valid code is being polled. A separate replacement command c
 that attempt before requesting a new code. Mining and refresh commands received during authorization
 leave the displayed code, activation URL, and expiry intact.
 
-The mining loop validates the access token at startup and at least hourly on the next inventory reload,
-using the same guarded retry/backoff path. It waits on state changes rather than polling blindly.
+Each accepted account owns a `SessionValidation` monitor following
+[Twitch’s token validation requirements](https://dev.twitch.tv/docs/authentication/validate-tokens/). Restoration validates immediately, even
+with a cached username or saved Stop. New admissions already validated their identity. A per-session
+mutex shares work with mining, standalone refresh, rejection handling and renewal preflight. After
+success the next check is due in an hour or at an earlier credible positive OAuth expiry (30-second
+minimum between short-lifetime checks). Outages and rate limits schedule bounded retries. The timer
+rechecks wall time at least every 15 seconds after sleeping. A rollback triggers a fresh check.
+Only validation HTTP 401 can expire an account. Generation checks discard late results. This schedule
+does not depend on the inventory interval. The mining loop waits on state changes.
 Settings changes, channel-control requests, refresh requests, higher-priority channel checks,
 three-minute current-channel status checks, and watch deadlines wake it through coroutine selection.
 The live recheck abandons offline or category-mismatched streams immediately; a changed broadcast ID
@@ -107,8 +116,12 @@ Existing Android mobile sessions remain supported. The older proposal to replace
 was not adopted; the new Android TV flow is separate and experimental (see below).
 
 `BrowserLoginAdmission` owns a single in-memory pairing lease: a random 72-bit one-use code with a
-ten-minute expiry and five-guess limit becomes a random 256-bit helper ticket. The initial ticket
-shares that expiry; accepted uploads extend it for 24 hours. New pairing, reset, and process restart
+ten-minute expiry and five-guess limit becomes a random 256-bit helper ticket. A successful claim starts a separate
+20-minute desktop deadline including up to 15 minutes of interaction and time for capture. Managed
+login has 16 minutes for startup, interaction and capture. The worker budgets eight minutes of
+interaction and reports its current step deadline. Submission starts a 150-second verification
+window with at most 120 seconds of verification work. Each expiry is bound to its admission
+generation. Accepted uploads extend the ticket for 24 hours. New pairing, reset, and process restart
 revoke it. Ticket-authenticated status reports only connected/verifying/ready/failed state. Late
 verification cannot commit after reset or a replacement. The desktop helper stops on capture, transfer, or
 verification failure; reconnect to resume. Expired integrity proof blocks authenticated requests
@@ -152,8 +165,14 @@ validation; retained-browser renewal requires its private browser lease.
 
 `BrowserSessionContext` optionally includes `sdk_cookie: {value, expires_at}` inside the existing
 encrypted session only (36 KiB maximum context). Older contexts remain readable. This is not a
-general cookie jar or persistent browser profile. `LocalMinerRuntime` schedules renewal five minutes
-before proof expiry, or shortly after startup for an expired proof with a saved seed. The private
+general cookie jar or persistent browser profile. `LocalMinerRuntime` wakes one renewal job at the earlier of a confirmed integrity
+rejection and the scheduled time. The lead before the usable cutoff is the smaller of 810 seconds
+and three quarters of the usable lifetime. This budgets two 375-second attempts (15-second identity
+check, 180-second issuance, 180-second verification), one 15-second retry and 45 seconds for
+persistence and overhead when proof lifetime permits. A ten-second minimum delay bounds fast cycles.
+A request-scoped signal requires an explicit integrity-only failure and successful OAuth check.
+Generic HTTP errors never imply rejected proof. Timed and reactive triggers share one owner and
+cannot bypass retry delays. A fresh candidate can survive a temporary verification outage in memory. The private
 `BrowserRenewalClient` sends a bounded context to the companion's fixed loopback `/renew` route and
 polls only its own attempt ID. Each attempt creates and removes a temporary profile. Container issuance
 uses ordinary Chromium on a separate authenticated Xvfb display: `xvfb-run -a`, a 1280x800 screen,
@@ -186,9 +205,17 @@ state/events/logs. The account `statusText` identifies the renewal mode.
 `/renew` with a lease captures a different, advancing proof and authenticated Drops
 evidence in that browser, bound to the original OAuth token/client/device. `/release` discards a
 transfer or cancels a renewal attempt without stopping the retained browser. `/revoke` accepts only
-the matching private lease and closes its browser/profile. Reset, replacement, authoritative expiry,
+the matching private lease and closes its browser/profile. Reset, committed replacement, authoritative expiry,
 and orderly JVM shutdown revoke that lease; Stop preserves it. Stale IDs/leases cannot stop a newer
 browser. Viewer input/frames remain disabled after Finish. There is no worker renewal timer.
+
+Starting a replacement closes only the previous transfer. Until a successful replacement is saved,
+the old retained lease remains available for restoration after cancellation, denial or expiry.
+With `upgradeRetainedBrowser` enabled, the next retained renewal after 30 minutes may also try
+independent issuance with the currently scoped SDK cookie when more than six minutes of proof
+remain. At most three attempts per lease are spaced at least six hours apart. The JVM checks
+OAuth identity, device, advancing proof and both Drops collections, then saves the replacement
+before revoking the old lease. Ordinary issuance failure falls back to retained capture.
 
 The retained profile remains on tmpfs and is not exported. A browser-service restart or orderly JVM
 shutdown requires reconnecting in this mode. An unexpected JVM-process restart can reuse a surviving
@@ -369,6 +396,16 @@ membership remains server-side for selection and is not included in campaign sta
 
 `snapshot.account.method` is `device`, `android_tv` (experimental), `browser`, or `dashboard` during integrated sign-in. An accepted
 integrated session uses `browser`, since its persisted credential type is the same as the helper's.
+`snapshot.sessionHealth` exposes `renewalMode` (`docker_sdk`, `docker_retained`, `desktop_helper`,
+`tv_refresh`, `manual` or `none`), `restartCapable`, `renewing`, `validationIssue` and nullable timestamps
+`validatedAt`, `renewedAt`, `nextValidationAt`, `nextRenewalAt`, `oauthExpiresAt` and `proofExpiresAt`.
+`account.expiresAt` concerns interactive admission only. `snapshot.miningRequested` remains
+available when no job is running. `POST /api/auth/check` takes `{}`, shares scheduled validation,
+and rejects repeated requests inside a minute with HTTP 429. `POST /api/auth/cancel` accepts only
+`{attempt}` matching the current integer `snapshot.loginAttempt`. A stale generation is a no-op.
+Managed dashboard status includes bounded `remainingSeconds` when known. These fields contain no
+private browser identifiers.
+
 `snapshot.account.browserRenewal` is normally null. During a renewal problem it contains a fixed
 `message`, a `proofExpired` boolean, and a nullable `retryAt` timestamp.
 The account's `reconnectRequired` flag enables the appropriate browser or TV sign-in action.
@@ -443,6 +480,23 @@ resolves these IDs against the serialized campaigns to render **Up next**. Each 
 The dashboard uses that drop's reward artwork, falling back to campaign art or initials, and shows
 confirmed watch minutes only when `progressKnown` is true.
 
+`queueEstimate` supplies eligible `minutes`, tightest `deadline`, `marginSeconds`, `reason` and
+`pendingPrerequisite`. Filtered-out rewards do not consume watch time. Shared prerequisites count
+once. Unknown progress leaves estimates null. Optional `deadlineAware` orders feasible candidates by
+smallest spare time inside each existing priority group, followed by unknown and negative budgets.
+It leaves user priorities and Auto Mode groups intact. The old comparator remains the default.
+State uses one timestamp for selection, effective start/end flags and active totals. SSE also projects
+the next campaign/drop boundary and minute changes in active estimates without upstream queries.
+A fresh event invalidates old fallback requests, including late failures. Stale EventSource instances
+cannot update the view.
+
+For large participant lists an unsuccessful search advances a bounded account/campaign cursor
+(500 entries, at most 100 distinct participants per pass). Eligibility checks and follow preferences
+apply to the current slice. A GraphQL 429 pauses new calls across concurrent lookups. A single watch
+checkpoint preserves confirmed observations and configuration recovery across refreshes for the
+same account, campaign, drop, channel, broadcast and link mode. Missing observations do not count
+as zero or advance the stall counter.
+
 `GET /api/categories/search?q=...&after=...` performs a read-only public category lookup. It accepts
 one `q` parameter of 2–100 characters and an optional opaque `after` cursor for queries of 4+ characters.
 It validates Host, method, duplicate/unknown parameters, and cursor size/characters, and returns
@@ -477,14 +531,19 @@ succeeds. Commands whose Twitch/network work continues asynchronously return HTT
 log clear holds the repository lock through deletion, so it cannot erase a later append. Long Twitch
 calls run on coroutines without holding an HTTP connection open. The browser suppresses an identical
 mutation while that command is in flight, and the runtime remains the final idempotency boundary.
-`/api/auth/start` begins login idempotently;
+`PUT /api/settings` also accepts boolean `deadlineAware`, `upgradeRetainedBrowser` and `operationalAlerts`,
+all off by default. The repository checks merged collection sizes before normalization and measures
+the actual UTF-8 representation including compatibility fields before atomic replacement. A list
+overflow or write over 512 KiB returns 409 without updating the stored or in-memory preferences.
+
+`/api/auth/start` begins login idempotently.
 `/api/auth/replace` explicitly invalidates the current device-code generation and requests a new code.
 The default UI uses `POST /api/auth/browser/start` with `{}` to create/replace pairing. The desktop
 helper uses POST `/api/auth/browser/claim` with `{code}`, `/submit` with `{ticket,context}`, and
 `/status` with `{ticket}`. These routes enforce the same Host, Origin, JSON, and 64 KiB request limits;
 context is independently capped at 36 KiB with exact fields and bounded ASCII header values. Claim
-returns a ticket only to the caller, submit returns 202 after local admission while verification runs
-asynchronously, and status returns only the lease state. `/login-helper.mjs` is a no-cache attachment.
+returns `ticket`, `expiresAt` and `interactiveSeconds` only to the caller. Submit returns 202 after
+local admission while verification runs asynchronously. Status returns lease state and revision. `/login-helper.mjs` is a no-cache attachment.
 
 Direct execution listens on loopback by default. Compose explicitly uses a container-internal
 `0.0.0.0` listener while retaining loopback host publication unless `.env` opts into LAN binding.
@@ -499,8 +558,11 @@ passes public campaign and reward metadata to a bounded worker. An already-claim
 an imported historical reward and a repeated inventory observation are silent. A failed history
 write produces no notification. Delivery is best effort and leaves the recorded claim intact.
 The worker sends one request at a time, keeps up to 32 pending alerts, and cancels stale work when
-the destination changes. A rate-limited destination stays on cooldown. The application never
-downloads reward artwork for notifications.
+the destination changes. Only a definite 429 is retried twice, honoring a bounded `Retry-After` or
+JSON `retry_after` from [Discord’s rate-limit response](https://docs.discord.com/developers/topics/rate-limits/). An ambiguous response is never replayed. The application never downloads reward
+artwork for notifications. Optional `operationalAlerts` samples runtime state every 15 seconds.
+Manual login required, 30 minutes without a usable requested watch and their recoveries produce
+fixed messages. Incident state and one-hour per-event cooldowns are local to the running process.
 
 The dashboard uses same-origin JSON POSTs under `/api/notifications/discord/`. `save` accepts a
 single `url` and acknowledges the encrypted write. `remove` and `test` accept an empty object.
@@ -654,9 +716,15 @@ shows `renewing` until verification and storage succeed or reconnection is neede
 no advertised expiry waits for that signal. A connection failure before writing the refresh grant
 or an explicit HTTP 429 schedules another attempt. Backoff starts at five seconds and doubles to
 five minutes. A longer numeric `Retry-After` is honored up to seven days, with a 15-second default
-for throttling. An ambiguous exchange
-requires reconnecting. After a successful exchange, validation and storage retries use the issued
-candidate. A crash between Twitch rotation and local commit can require reconnecting. An
+for throttling. The [device grant](https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow)
+uses a single-use refresh token. The AES-GCM `session.enc` envelope retains the accepted fields and adds an atomic
+`tvExchangePending` marker **before** sending. A proven deferral saves `tvRetryAt`. The returned
+`tvCandidate` pair is checkpointed before validation, inherits the original account/client/device,
+and cannot be used for mining. Restore resumes verification without another exchange. A marker
+without a candidate requires reconnecting even if a crash occurred before the send. This closes
+the replay window at the cost of conservative recovery. Validated atomic replacement clears pending
+state and records `renewedAt`. Reset deletes it. A new rotation waits at least 30 seconds after a
+successful renewal to guard against a tight loop with very short advertised lifetimes. An
 expired TV access token preserves its encrypted refresh credential for renewal.
 
 `ClaimHistoryStore` writes account-scoped `claims-<numeric-user-id>.json` files using owner-only atomic
@@ -673,7 +741,14 @@ Importing benefit evidence requires every benefit and a matching award window. D
 history are local first-confirmation times, not asserted Twitch award times. Sign-out retains history
 on disk, while another account cannot read it through the API.
 
-`GET /api/claims` returns only `{records:[{campaignId,dropId,campaign,reward,game,state,recordedAt}]}`
+The Twitch claim mutation uses a one-shot request body to prevent
+[OkHttp follow-up requests](https://github.com/square/okhttp/blob/parent-4.12.0/okhttp/src/main/kotlin/okhttp3/internal/http/RetryAndFollowUpInterceptor.kt). A transport follow-up cannot bypass pending
+intent. History failure preserves the file and sets `snapshot.claimIssue`. Reconciliation is retried
+on inventory loads, with a one-minute refresh target during active mining while paused. Independent
+watching remains available. Each committed history write updates `snapshot.claimRevision`. The open
+history view reloads on account, issue or revision changes and rejects old-account responses.
+
+`GET /api/claims` returns only `{userId,records:[{campaignId,dropId,campaign,reward,game,state,recordedAt}]}`
 for the authenticated snapshot account. Loading failures return a stable 503 `error`. No claim
 instance IDs, access/refresh tokens, or filesystem paths are returned.
 
@@ -704,7 +779,12 @@ and `canClaim=false`. Its dependents stay locked until the prerequisite is claim
 whose benefits are all `BADGE` or `EMOTE` can still be claimed. Missing benefits or mixed game
 rewards require linking when the account is known to be unlinked. A link URL alone supplies no claim
 restriction. Later inventory can report a confirmed link and release the deferral. An intervening
-inventory with missing link evidence retains the earlier restriction within the session.
+inventory with missing link evidence retains the earlier restriction across same-account renewals.
+`ACCOUNT_NOT_CONNECTED` waits for a fresh linked opportunity for that drop. Terminal ineligibility
+remains suppressed. Changing accounts or resetting clears in-memory link and attempt evidence.
+Required account collections must be arrays. Malformed or omitted records can retain bounded
+display-only data flagged `stale` on the campaign or drop. Stale rows cannot authorize prerequisites,
+claim reconciliation, generated IDs or selection. Valid empty collections remain authoritative.
 
 The dependency evaluator detects missing IDs, duplicate IDs, cycles/excessive depth, impossible
 windows, expired unearned prerequisites, and non-watch rewards. Shared prerequisites remain useful

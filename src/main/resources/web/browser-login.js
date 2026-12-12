@@ -29,6 +29,10 @@ function paint(next) {
   byId('status').textContent = approval && state === 'interactive' ? 'Waiting for your approval on Twitch.' :
     approval && state === 'ready' ? 'Connected. The server will renew this login. You can return to the dashboard.' :
     text[state] || 'Browser service is unavailable.';
+  if (Number.isFinite(next.remainingSeconds) && ['interactive','capturing'].includes(state)) {
+    const remaining = Math.max(0,next.remainingSeconds);
+    byId('status').textContent += ` ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')} remaining in this step.`;
+  }
   byId('start').disabled = ['starting','interactive','capturing','unavailable'].includes(state);
   byId('start').textContent = approvalRequested ? 'Open approval browser' : state === 'idle' ? 'Start sign-in' : 'Restart sign-in';
   byId('finish').hidden = approval || state !== 'interactive';

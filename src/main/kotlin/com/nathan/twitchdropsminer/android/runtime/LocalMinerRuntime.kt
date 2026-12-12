@@ -1,6 +1,12 @@
 package com.nathan.twitchdropsminer.android.runtime
 
 import app.twitchdockdrops.security.SafeText
+import com.nathan.twitchdropsminer.android.data.local.PersistenceFileState
+import com.nathan.twitchdropsminer.android.data.local.SessionRecord
+import com.nathan.twitchdropsminer.android.data.model.SessionHealth
+import com.nathan.twitchdropsminer.android.data.model.timing
+import com.nathan.twitchdropsminer.android.data.twitch.SessionSignals
+import kotlinx.coroutines.withContext
 import com.nathan.twitchdropsminer.android.data.local.LogRepository
 import com.nathan.twitchdropsminer.android.data.local.SecureSessionStore
 import com.nathan.twitchdropsminer.android.data.local.SettingsRepository
@@ -113,18 +119,25 @@ class LocalMinerRuntime(
     private var authJob: Job? = null
     private var inventoryRefreshJob: Job? = null
     private var browserRenewalJob: Job? = null
+    @Volatile private var validation: SessionValidation? = null
+    private var validationJob: Job? = null
+    private var clockRetry: Job? = null
+    private var browserWake: CoroutineChannel<Unit>? = null
     private var tvRenewal: TvRenewalRequest? = null
     // Keep explicit Stop authoritative even when its durable write fails.
     private var miningRequested = settingsRepository.settings.value.miningRequested
     private var browserLease: String? = null
-    private var shuttingDown = false
+    @Volatile private var shuttingDown = false
     @Volatile private var sessionGeneration = 0L
     @Volatile private var authRunGeneration = 0L
     @Volatile private var miningRunGeneration = 0L
     @Volatile private var inventoryRefreshRunGeneration = 0L
     private var dropsClaimedThisSession = 0
     private val claimHistory = com.nathan.twitchdropsminer.android.data.local.ClaimHistoryStore(
-        secureSessionStore.dataDirectory, claimFailureCooldown, onDropClaimed, clock,
+        secureSessionStore.dataDirectory, claimFailureCooldown, onDropClaimed, now = clock,
+        onChanged = { account, revision ->
+            _snapshot.update { if (it.account.userId == account) it.copy(claimRevision = revision) else it }
+        },
     )
     fun claimHistoryJson(): String {
         val account = snapshot.value.account
@@ -136,6 +149,18 @@ class LocalMinerRuntime(
         ClaimAttemptTracker(claimFailureCooldown, clock),
         claimHistory,
     )
+    private var evidenceOwner: String? = null
+    private val unlinked = linkedSetOf<String>()
+
+    private fun bindEvidence(user: String?) {
+        if (evidenceOwner == user) return
+        evidenceOwner = user
+        unlinked.clear()
+        dropsClaimedThisSession = 0
+        dropClaimHandler.clearAttempts()
+        _snapshot.update { it.copy(claimRevision = 0, claimIssue = null, dropsClaimedThisSession = 0) }
+    }
+
     private val failedChannelSkips = mutableMapOf<Long, Instant>()
     private val channelControlRequests = MutableStateFlow(ChannelControlRequest())
     private var nextEventRefreshAt = Instant.MIN
@@ -163,13 +188,85 @@ class LocalMinerRuntime(
 
     suspend fun bootstrap() = restoreStoredSession()
 
-    private suspend fun restoreStoredSession(holdTvExchange: Boolean = false) {
-        val session = secureSessionStore.twitchSession()
+    private fun stopValidation() {
+        clockRetry?.cancel()
+        validationJob?.cancel()
+        validation = null
+        browserWake = null
+    }
+
+    fun checkSession(): Boolean = validation?.request() == true
+
+    private fun startValidation(session: StoredTwitchSession, verified: Boolean) {
+        stopValidation()
+        val generation = sessionGeneration
+        val browser = session.browserContext
+        val mode = when {
+            browser?.sdkCookie != null -> "docker_sdk"
+            browser?.browserLease != null -> "docker_retained"
+            browser != null -> "desktop_helper"
+            session.capabilities.publicCatalog && session.refreshToken != null -> "tv_refresh"
+            else -> "manual"
+        }
+        _snapshot.update { it.copy(health = SessionHealth(
+            renewalMode = mode,
+            restartCapable = (mode == "docker_sdk" && browserRenewal != null) || mode == "tv_refresh",
+            validatedAt = if (verified) now() else null,
+            renewedAt = session.renewedAt,
+            oauthExpiresAt = session.tokenExpiresAt,
+            proofExpiresAt = browser?.expiresAt,
+            nextValidationAt = if (verified) null else now(),
+        ), miningRequested = miningRequested) }
+        val monitor = SessionValidation(session, twitchApiClient, clock, verified, report = { identity, checked, next ->
+            _snapshot.update { current ->
+                if (generation != sessionGeneration || shuttingDown || current.account.userId != session.userId) current
+                else current.copy(
+                    account = current.account.copy(username = identity?.username ?: current.account.username),
+                    health = current.health.copy(
+                        validatedAt = if (identity == null) current.health.validatedAt else checked,
+                        oauthExpiresAt = identity?.expiresAt ?: current.health.oauthExpiresAt,
+                        nextValidationAt = next,
+                        validationIssue = if (identity == null) "OAuth check unavailable. Saved login preserved. Retrying automatically." else null,
+                    ),
+                )
+            }
+            if (identity?.expiresAt != null && generation == sessionGeneration) {
+                tvRenewal?.takeIf { it.generation == generation }?.updateDeadline(identity.expiresAt)
+            }
+        }, invalid = { runtimeCommands.send(RuntimeCommand.ExpireSession(generation, "Twitch session expired. Reconnect Twitch.")) })
+        if (verified) _snapshot.update { it.copy(health = it.health.copy(nextValidationAt = monitor.nextDeadline)) }
+        validation = monitor
+        validationJob = scope.launch { monitor.monitor() }
+    }
+
+    private fun sessionSignals(generation: Long, session: StoredTwitchSession): SessionSignals {
+        val checks = validation
+        return SessionSignals(
+            validateRejection = { checks?.check(rejection = true) ?: twitchApiClient.validateSession(session) },
+            integrityRejected = {
+                currentCoroutineContext().ensureActive()
+                ensureCurrentOperation()
+                runtimeCommands.send(RuntimeCommand.ProofRejected(generation))
+            },
+        )
+    }
+
+    private suspend fun restoreStoredSession(failed: Boolean = false) {
+        val record = secureSessionStore.readRecord()
+        val session = record?.accepted
+        val warning = secureSessionStore.loadStatus.diagnostic
+        if (session == null && secureSessionStore.loadStatus.state in setOf(PersistenceFileState.ClockSkew, PersistenceFileState.Unreadable)) {
+            val generation = sessionGeneration
+            clockRetry?.cancel()
+            clockRetry = scope.launch { delay(30_000); runtimeCommands.send(RuntimeCommand.RetryRestore(generation)) }
+        }
+        bindEvidence(session?.userId)
         twitchApiClient.bindChannelAccount(session?.userId)
         _snapshot.update {
             it.copy(
+                loginAttempt = null,
                 account = if (session == null) {
-                    LoginSession(LoginState.LoggedOut, "Twitch login required")
+                    LoginSession(LoginState.LoggedOut, warning ?: "Twitch login required")
                 } else {
                     LoginSession(
                         state = LoginState.LoggedIn,
@@ -180,21 +277,20 @@ class LocalMinerRuntime(
                         capabilities = session.capabilities,
                     )
                 },
+                miningRequested = miningRequested,
+                error = warning ?: if (failed) it.error else null,
                 lastUpdate = now(),
             )
         }
         if (session != null) {
-            if (holdTvExchange && session.capabilities == SessionCapabilities.AndroidTv) {
-                val request = TvRenewalRequest(sessionGeneration).also { it.exchangeStarted = true }
-                tvRenewal = request
-                tvRenewalNeedsLogin(request, "The previous TV token exchange could not be confirmed. Request a new TV code.")
-            } else scheduleBrowserRenewal(session)
+            startValidation(session, verified = false)
+            scheduleBrowserRenewal(session, record)
             if (_snapshot.value.account.browserProofExpired) return
             if (miningRequested) {
                 appendActivity(RuntimePhase.LoadingInventory, "Resuming mining with the saved Twitch login")
-                enqueueCoalesced(RuntimeCommand.StartMining())
-            } else {
-                refreshInventory()
+                handleStartMining(RuntimeCommand.StartMining())
+            } else if (!failed) {
+                handleRefreshInventory()
             }
         }
     }
@@ -203,6 +299,21 @@ class LocalMinerRuntime(
         for (command in runtimeCommands) {
             try {
                 when (command) {
+                    is RuntimeCommand.CancelLogin -> if (command.generation == authRunGeneration &&
+                        !shuttingDown && loginInProgress()) restoreAfterBrowserLogin()
+                    is RuntimeCommand.RetryRestore -> if (!shuttingDown && command.generation == sessionGeneration) restoreStoredSession()
+                    is RuntimeCommand.ProofRejected -> if (!shuttingDown && command.generation == sessionGeneration &&
+                        !_snapshot.value.account.browserProofExpired) {
+                        browserWake?.trySend(Unit)
+                        val notice = if (browserWake != null) BrowserRenewalNotice.Waiting
+                            else if (browserAdmission.hasAcceptedHelper()) BrowserRenewalNotice.HelperRequired
+                            else if (_snapshot.value.health.renewalMode == "desktop_helper") BrowserRenewalNotice.HelperDisconnected
+                            else BrowserRenewalNotice.ServiceDisabled
+                        handleBrowserRenewalUpdate(RuntimeCommand.BrowserRenewalUpdate(command.generation, notice, proofExpired = true))
+                    }
+                    is RuntimeCommand.LoginFailed -> if (command.generation == authRunGeneration && !shuttingDown) {
+                        restoreFailedLogin(command.task, command.reason)
+                    }
                     is RuntimeCommand.TwitchEventHint -> if (isCurrentMiningRun(command.sessionGeneration, command.miningGeneration) && !now().isBefore(nextEventRefreshAt)) { nextEventRefreshAt = now().plusSeconds(10); inventoryRefreshRequests.update { it + 1 } }
                     RuntimeCommand.StartTvAuthentication -> handleStartAuthentication(replace = true, television = true)
                     RuntimeCommand.StartAuthentication -> handleStartAuthentication(replace = false)
@@ -227,11 +338,11 @@ class LocalMinerRuntime(
                 }
             } catch (error: CancellationException) {
                 command.completeExceptionally(error)
-                throw error
+                currentCoroutineContext().ensureActive()
             } catch (error: Throwable) {
                 command.completeExceptionally(error)
                 runCatching {
-                    reportUnexpectedCommandFailure(command, error)
+                    reportUnexpectedCommandFailure(command)
                 }
             } finally {
                 command.coalescingKey?.let { key ->
@@ -247,8 +358,6 @@ class LocalMinerRuntime(
             appendActivity(RuntimePhase.Idle, "Twitch is already connected")
             return
         }
-        clearBrowserAdmission()
-        browserRenewalJob?.cancel(); browserRenewalJob = null
         val currentAuthorization = _snapshot.value.account
         if (
             !replace &&
@@ -257,6 +366,9 @@ class LocalMinerRuntime(
         ) {
             return
         }
+        clearBrowserAdmission()
+        stopValidation()
+        browserRenewalJob?.cancel(); browserRenewalJob = null
         authRunGeneration += 1L
         val authGeneration = authRunGeneration
         authJob?.cancel()
@@ -270,7 +382,6 @@ class LocalMinerRuntime(
         waitingForNetwork = false
         val existingDeviceId = secureSessionStore.twitchSession()?.deviceId
         sessionGeneration += 1L
-        if (!television) revokeBrowserLease()
         // Replace atomically only after a new login succeeds. A failed device request must not
         // destroy an older credential (including one preserved because its key did not match).
         _snapshot.update {
@@ -278,6 +389,7 @@ class LocalMinerRuntime(
                 phase = RuntimePhase.Connecting,
                 account = LoginSession(LoginState.LoginRequired, "Preparing Twitch device login", method = if (television) "android_tv" else "device"),
                 currentTask = "Preparing Twitch device login",
+                loginAttempt = authGeneration,
                 currentChannel = null,
                 activeCampaign = null,
                 activeDrop = null,
@@ -301,29 +413,33 @@ class LocalMinerRuntime(
     private suspend fun handleAuthenticationSucceeded(
         command: RuntimeCommand.AuthenticationSucceeded,
     ) {
-        if (command.authGeneration != authRunGeneration) {
+        if (command.browserLease != null && !browserAdmission.canCommit(command.browserLease)) return
+        if (shuttingDown || command.authGeneration != authRunGeneration) {
             return
         }
+        val accepted = if (command.helperRenewal) command.session.copy(renewedAt = now()) else command.session
         try {
-            command.session.browserContext?.requireFresh(now())
-            secureSessionStore.saveTwitchSession(command.session)
+            accepted.browserContext?.requireFresh(now())
+            secureSessionStore.saveTwitchSession(accepted)
         } catch (error: CancellationException) { throw error }
         catch (_: Exception) {
             command.browserLease?.let { if (command.helperRenewal) browserAdmission.retry(it) else browserAdmission.failed(it) }
             if (command.helperRenewal) return
-            throw IllegalStateException("The verified login could not be saved. Your previous session is preserved.")
+            restoreFailedLogin("Twitch login failed", "The verified login could not be saved. Your previous session is preserved.")
+            return
         }
         if (command.helperRenewal) cancelForBrowserAuthentication() else sessionGeneration++
-        if (command.session.clientId == com.nathan.twitchdropsminer.android.data.twitch.TwitchTvClientId) revokeBrowserLease()
+        if (browserLease != command.session.browserContext?.browserLease) revokeBrowserLease()
         command.browserLease?.let {
             browserAdmission.accepted(it, command.session.userId)
             browserPairingTimeout?.cancel()
             browserPairingTimeout = null
         }
-        installAuthenticatedSession(command.session)
+        installAuthenticatedSession(accepted)
     }
 
     private suspend fun installAuthenticatedSession(session: StoredTwitchSession) {
+        bindEvidence(session.userId)
         twitchApiClient.bindChannelAccount(session.userId)
         authJob = null
         _snapshot.update {
@@ -338,6 +454,7 @@ class LocalMinerRuntime(
                     capabilities = session.capabilities,
                 ),
                 currentTask = "Twitch login complete",
+                loginAttempt = null,
                 progressSummary = "Loading drops inventory.",
                 progressStatus = "not_checked",
                 progressStatusDetail = null,
@@ -346,8 +463,10 @@ class LocalMinerRuntime(
                 inventoryStatus = null,
                 catalogUpdatedAt = null,
                 rewardCatalogUpdatedAt = null,
-                campaigns = emptyList(),
-                rewardCampaigns = emptyList(),
+                campaigns = if (it.account.userId == session.userId && it.account.method == session.capabilities.method)
+                    it.campaigns.map { campaign -> campaign.asStale() } else emptyList(),
+                rewardCampaigns = if (it.account.userId == session.userId && it.account.method == session.capabilities.method)
+                    it.rewardCampaigns else emptyList(),
                 rewardCampaignsAvailable = false,
                 rewardCampaignsStatus = if (session.capabilities.openRewardCampaigns) "not_checked" else "unsupported",
                 channels = emptyList(),
@@ -359,18 +478,19 @@ class LocalMinerRuntime(
             )
         }
         appendActivity(RuntimePhase.Idle, "Twitch session saved securely")
+        startValidation(session, verified = true)
         scheduleBrowserRenewal(session)
         if (miningRequested) {
             appendActivity(RuntimePhase.LoadingInventory, "Resuming mining after Twitch login")
-            enqueueCoalesced(RuntimeCommand.StartMining())
+            handleStartMining(RuntimeCommand.StartMining())
         } else {
-            enqueueCoalesced(RuntimeCommand.RefreshInventory)
+            handleRefreshInventory()
         }
     }
 
     private suspend fun handleStartMining(command: RuntimeCommand.StartMining) {
         if (shuttingDown) return
-        if (command.persistIntent) {
+        if (command.persistIntent && (!miningRequested || !settingsRepository.settings.value.miningRequested)) {
             persistMiningIntent(requested = true)
         }
         if (!miningRequested) return // An explicit Stop can precede a queued automatic resume.
@@ -405,14 +525,14 @@ class LocalMinerRuntime(
         miningRunGeneration += 1L
         val runGeneration = miningRunGeneration
         val expectedSessionGeneration = sessionGeneration
-        dropClaimHandler.clearAttempts()
+        bindEvidence(session.userId)
         twitchApiClient.bindChannelAccount(session.userId)
         failedChannelSkips.clear()
         lastLoggedExcludedCampaignIds = emptySet()
         waitingForNetwork = false
         _snapshot.update { it.copy(miningActive = true, error = null) }
         val job = scope.launch(
-            context = RuntimeOperationGuard {
+            context = sessionSignals(expectedSessionGeneration, session) + RuntimeOperationGuard {
                 isCurrentMiningRun(expectedSessionGeneration, runGeneration)
             },
             start = CoroutineStart.LAZY,
@@ -457,7 +577,10 @@ class LocalMinerRuntime(
 
     private suspend fun handleStopMining(command: RuntimeCommand.StopMining) {
         if (command.shutdown) {
+            val checks = validationJob
+            stopValidation()
             shuttingDown = true
+            checks?.join()
             twitchApiClient.bindChannelAccount(null)
             clearBrowserAdmission()
             authRunGeneration++; sessionGeneration++; inventoryRefreshRunGeneration++
@@ -467,6 +590,8 @@ class LocalMinerRuntime(
             inventoryRefreshJob?.cancelAndJoin(); inventoryRefreshJob = null
         }
         if (command.persistIntent) {
+            if (!miningRequested && !settingsRepository.settings.value.miningRequested &&
+                miningJob?.isActive != true && !snapshot.value.miningActive) return
             persistMiningIntent(requested = false)
         }
         miningRunGeneration += 1L
@@ -492,6 +617,7 @@ class LocalMinerRuntime(
 
     private suspend fun persistMiningIntent(requested: Boolean) {
         miningRequested = requested
+        _snapshot.update { it.copy(miningRequested = requested) }
         try {
             settingsRepository.update { it.copy(miningRequested = requested) }
         } catch (error: CancellationException) {
@@ -500,8 +626,7 @@ class LocalMinerRuntime(
             runCatchingCancellable {
                 logRepository.append(
                     "WARN",
-                    "Mining intent could not be saved: ${SafeText.diagnostic(error.message, 160)}; " +
-                        "it will not survive a restart.",
+                    "Mining intent could not be saved and it will not survive a restart. Check storage and settings capacity.",
                 )
             }
         }
@@ -542,7 +667,7 @@ class LocalMinerRuntime(
         val refreshGeneration = inventoryRefreshRunGeneration
         val expectedSessionGeneration = sessionGeneration
         val job = scope.launch(
-            context = RuntimeOperationGuard {
+            context = sessionSignals(expectedSessionGeneration, session) + RuntimeOperationGuard {
                 isCurrentInventoryRefresh(expectedSessionGeneration, refreshGeneration)
             },
             start = CoroutineStart.LAZY,
@@ -571,6 +696,7 @@ class LocalMinerRuntime(
 
     private suspend fun handleResetSession(command: RuntimeCommand.ResetSession) {
         twitchApiClient.bindChannelAccount(null)
+        stopValidation()
         miningRequested = false
         browserRenewalJob?.cancel(); browserRenewalJob = null
         clearBrowserAdmission()
@@ -587,11 +713,10 @@ class LocalMinerRuntime(
         revokeBrowserLease()
         secureSessionStore.clear()
         settingsRepository.resetSessionSettings()
-        dropsClaimedThisSession = 0
-        dropClaimHandler.clearAttempts()
+        bindEvidence(null)
         failedChannelSkips.clear()
         waitingForNetwork = false
-        logRepository.append("INFO", "Twitch session reset")
+        runCatchingCancellable { logRepository.append("INFO", "Twitch session reset") }
         _snapshot.value = RuntimeSnapshot(
             phase = RuntimePhase.Stopped,
             account = LoginSession(LoginState.LoggedOut, "Twitch login required"),
@@ -606,6 +731,7 @@ class LocalMinerRuntime(
         if (command.expectedSessionGeneration != sessionGeneration) {
             return
         }
+        validationJob?.cancel(); validation = null
         val expiredSession = secureSessionStore.twitchSession()
         val renewableTv = expiredSession?.takeIf { it.capabilities == SessionCapabilities.AndroidTv && it.refreshToken != null }
         if (renewableTv != null) {
@@ -640,7 +766,8 @@ class LocalMinerRuntime(
             }
             it.copy(
                 account = LoginSession(if (renewing) LoginState.Renewing else LoginState.Expired, status,
-                    method = expiredSession?.capabilities?.method ?: it.account.method),
+                    method = expiredSession?.capabilities?.method ?: it.account.method, reconnectRequired = !renewing),
+                health = it.health.copy(nextValidationAt = null, validationIssue = null),
                 channels = it.channels.map { channel -> channel.copy(watching = false) },
                 currentChannel = null,
                 activeCampaign = null,
@@ -650,33 +777,45 @@ class LocalMinerRuntime(
                 error = if (renewing) null else command.message ?: "Twitch session expired",
             )
         }
-        renewal?.wake?.complete(Unit)
+        renewal?.wake()
     }
 
-    private suspend fun reportUnexpectedCommandFailure(command: RuntimeCommand, error: Throwable) {
-        val message = error.message ?: "Runtime command failed unexpectedly."
+    private suspend fun reportUnexpectedCommandFailure(command: RuntimeCommand) {
+        val message = "Runtime command failed. Check storage and try again."
         updateSnapshot(RuntimePhase.Error, "Runtime command failed") {
             it.copy(error = message)
         }
         appendActivity(RuntimePhase.Error, "Runtime command failed", "${command.label}: $message")
     }
 
-    fun startTvAuthentication() { enqueueCoalesced(RuntimeCommand.StartTvAuthentication) }
+    fun cancelLogin(generation: Long) = runtimeCommands.trySend(RuntimeCommand.CancelLogin(generation)).isSuccess
 
-    fun startAuthentication() {
-        enqueueCoalesced(RuntimeCommand.StartAuthentication)
-    }
+    fun startTvAuthentication(): Boolean = enqueueCoalesced(RuntimeCommand.StartTvAuthentication)
 
-    fun startBrowserAuthentication() { enqueueCoalesced(RuntimeCommand.StartBrowserAuthentication) }
+    fun startAuthentication(): Boolean = enqueueCoalesced(RuntimeCommand.StartAuthentication)
+
+    fun startBrowserAuthentication(): Boolean = enqueueCoalesced(RuntimeCommand.StartBrowserAuthentication)
     suspend fun startManagedBrowserAuthentication(): String {
         val completed = CompletableDeferred<String>()
         runtimeCommands.send(RuntimeCommand.StartManagedBrowserAuthentication(completed))
         return completed.await()
     }
-    fun claimBrowserLogin(code: String): String = browserAdmission.claim(code)
+    fun claimBrowserLogin(code: String): String {
+        val ticket = browserAdmission.claim(code)
+        val expiry = browserAdmission.deadline(ticket)
+        _snapshot.update {
+            if (it.account.oauthCode != code || it.account.method != "browser") it else it.copy(
+                account = it.account.copy(oauthCode = null, expiresAt = expiry, statusText = "Waiting for desktop sign-in and capture"),
+                currentTask = "Complete sign-in in the desktop browser",
+            )
+        }
+        return ticket
+    }
+
+    fun browserLoginDeadline(ticket: String): Instant = browserAdmission.deadline(ticket)
     fun browserLoginStatus(ticket: String): String = browserAdmission.status(ticket)
     private fun loginInProgress(): Boolean =
-        browserAdmission.pending() || (authJob?.isActive == true && !snapshot.value.account.isAuthenticated)
+        browserAdmission.pending() || (snapshot.value.loginAttempt != null && !snapshot.value.account.isAuthenticated)
     fun helperLoginReceipt(ticket: String): Pair<String, Long> = browserAdmission.receipt(ticket)
     suspend fun endManagedBrowserLogin(ticket: String) {
         val generation = browserAdmission.pendingGeneration(ticket) ?: return
@@ -704,6 +843,7 @@ class LocalMinerRuntime(
     }
 
     private fun cancelForBrowserAuthentication() {
+        stopValidation()
         browserRenewalJob?.cancel(); browserRenewalJob = null
         authRunGeneration++
         sessionGeneration++
@@ -716,15 +856,21 @@ class LocalMinerRuntime(
 
     private suspend fun handleStartBrowserAuthentication(managed: Boolean = false): String? {
         cancelForBrowserAuthentication()
-        revokeBrowserLease()
-        val (code, expiry) = browserAdmission.open()
+        val (code, pairingExpiry) = browserAdmission.open()
         val attempt = requireNotNull(browserAdmission.pendingGeneration())
         browserPairingTimeout?.cancel()
+        val ticket = if (managed) browserAdmission.claim(code, managed = true) else null
+        val expiry = ticket?.let(browserAdmission::deadline) ?: pairingExpiry
         browserPairingTimeout = scope.launch {
-            delay(Duration.between(now(), expiry).toMillis().coerceAtLeast(0))
-            runtimeCommands.send(RuntimeCommand.EndBrowserLogin(attempt))
+            while (isActive) {
+                val deadline = browserAdmission.deadline(attempt) ?: return@launch
+                if (now() >= deadline) {
+                    runtimeCommands.send(RuntimeCommand.EndBrowserLogin(attempt))
+                    return@launch
+                }
+                delay(Duration.between(now(), deadline).toMillis().coerceIn(1, 5000))
+            }
         }
-        val ticket = if (managed) browserAdmission.claim(code) else null
         updateSnapshot(RuntimePhase.Authenticating, if (managed) "Open dashboard login" else "Connect the browser login helper") {
             it.copy(account = LoginSession(LoginState.LoginRequired, if (managed) "Waiting for dashboard login" else "Waiting for browser helper",
                 oauthCode = if (managed) null else code, expiresAt = expiry, method = if (managed) "dashboard" else "browser"),
@@ -738,7 +884,21 @@ class LocalMinerRuntime(
         cancelForBrowserAuthentication()
         clearBrowserAdmission()
         updateSnapshot(RuntimePhase.Stopped, "Sign-in closed") { it.copy(error = null, miningActive = false) }
-        restoreStoredSession(holdTvExchange = tvRenewal?.exchangeStarted == true)
+        restoreStoredSession()
+    }
+
+    private suspend fun restoreFailedLogin(task: String, reason: String) {
+        cancelForBrowserAuthentication()
+        browserPairingTimeout?.cancel()
+        val method = snapshot.value.account.method
+        restoreStoredSession(failed = true)
+        val saved = snapshot.value.account.isAuthenticated
+        _snapshot.update {
+            it.copy(loginAttempt = null, phase = if (saved) it.phase else RuntimePhase.Error, currentTask = task,
+                account = if (saved) it.account else LoginSession(LoginState.LoginRequired, "Login failed", method = method),
+                error = reason, lastUpdate = now())
+        }
+        appendActivity(RuntimePhase.Error, task, reason)
     }
 
     private suspend fun handleSubmitBrowserSession(command: RuntimeCommand.SubmitBrowserSession) {
@@ -747,7 +907,8 @@ class LocalMinerRuntime(
         if (!renewing) cancelForBrowserAuthentication()
         val generation = authRunGeneration
         if (!renewing) updateSnapshot(RuntimePhase.Authenticating, "Verifying browser login") {
-            it.copy(account = LoginSession(LoginState.LoginRequired, "Verifying browser login", method = "browser"),
+            it.copy(account = LoginSession(LoginState.Verifying, "Verifying browser login", method = it.account.method,
+                expiresAt = browserAdmission.deadline(command.ticket)),
                 miningActive = false, currentChannel = null, activeCampaign = null, activeDrop = null,
                 channelSearchInProgress = false, error = null)
         }
@@ -771,9 +932,8 @@ class LocalMinerRuntime(
                 if (isCurrentAuthentication(generation)) {
                     if (renewing && temporaryBrowserFailure(error)) browserAdmission.retry(lease.generation)
                     else browserAdmission.failed(lease.generation)
-                    if (!renewing) updateSnapshot(RuntimePhase.Error, "Browser login verification failed") {
-                        it.copy(error = "Twitch did not accept the browser session. Retry dashboard sign-in or the desktop helper; saved credentials were preserved.")
-                    }
+                    if (!renewing) runtimeCommands.send(RuntimeCommand.LoginFailed(generation, "Browser login verification failed",
+                        "Twitch did not accept the browser login. Retry sign-in. Saved credentials were preserved."))
                 }
             }
         }
@@ -807,9 +967,7 @@ class LocalMinerRuntime(
         } ?: throw java.io.IOException("Browser verification timed out.")
     }
 
-    fun replaceAuthentication() {
-        enqueueCoalesced(RuntimeCommand.ReplaceAuthentication)
-    }
+    fun replaceAuthentication(): Boolean = enqueueCoalesced(RuntimeCommand.ReplaceAuthentication)
 
     private suspend fun runAuthentication(
         authGeneration: Long,
@@ -848,7 +1006,7 @@ class LocalMinerRuntime(
                     updateSnapshot(RuntimePhase.Connecting, "Twitch login temporarily unavailable") {
                         it.copy(
                             account = LoginSession(LoginState.LoginRequired, "Preparing Twitch device login", method = if (television) "android_tv" else "device"),
-                            error = "${error.message ?: "Unable to request a Twitch device code."} " +
+                            error = "${error.safeFailure("Unable to request a Twitch device code.")} " +
                                 "Retrying in ${retryDelay.runtimeLabel()}.",
                         )
                     }
@@ -877,12 +1035,8 @@ class LocalMinerRuntime(
             val token = pollForDeviceToken(authenticationApi, activeAuthorization, deviceId, authGeneration)
             if (token == null) {
                 ensureCurrentAuthentication(authGeneration)
-                updateSnapshot(RuntimePhase.Error, "Twitch device code expired") {
-                    it.copy(
-                        account = LoginSession(LoginState.LoginRequired, "Device code expired", method = it.account.method),
-                        error = "Twitch device code expired. Start login again.",
-                    )
-                }
+                runtimeCommands.send(RuntimeCommand.LoginFailed(authGeneration, "Twitch device code expired",
+                    "Twitch device code expired. Start login again."))
                 return
             }
 
@@ -903,13 +1057,8 @@ class LocalMinerRuntime(
             throw error
         } catch (error: Throwable) {
             if (isCurrentAuthentication(authGeneration)) {
-                updateSnapshot(RuntimePhase.Error, "Twitch login failed") {
-                    it.copy(
-                        account = LoginSession(LoginState.LoginRequired, "Login failed", method = if (television) "android_tv" else "device"),
-                        error = error.message ?: "Twitch login failed",
-                    )
-                }
-                appendActivity(RuntimePhase.Error, "Twitch login failed", error.message)
+                runtimeCommands.send(RuntimeCommand.LoginFailed(authGeneration, "Twitch login failed",
+                    error.message ?: "Twitch login failed"))
             }
         }
     }
@@ -974,7 +1123,7 @@ class LocalMinerRuntime(
                         accessToken = token.accessToken, userId = identity.userId, deviceId = deviceId,
                         username = identity.username, savedAt = now(), clientId = if (television) TwitchTvClientId else null,
                         refreshToken = if (television) token.refreshToken else null,
-                        tokenExpiresAt = if (television) token.expiresAt else null,
+                        tokenExpiresAt = identity.expiresAt ?: token.expiresAt,
                     )
                 }
                 if (television) api.validateTvAccountInventory(candidate)
@@ -1005,13 +1154,9 @@ class LocalMinerRuntime(
         error is java.io.IOException || (error is TwitchApiException &&
             (error.type == TwitchApiErrorType.Network || error.httpStatus == 408 || error.httpStatus == 429 || error.httpStatus in 500..599))
 
-    fun startMining() {
-        enqueueCoalesced(RuntimeCommand.StartMining(persistIntent = true))
-    }
+    fun startMining(): Boolean = enqueueCoalesced(RuntimeCommand.StartMining(persistIntent = true))
 
-    fun stopMining() {
-        enqueueCoalesced(RuntimeCommand.StopMining(persistIntent = true))
-    }
+    fun stopMining(): Boolean = enqueueCoalesced(RuntimeCommand.StopMining(persistIntent = true))
 
     suspend fun stopMiningAndJoin(shutdown: Boolean = false) {
         val completed = CompletableDeferred<Unit>()
@@ -1019,9 +1164,7 @@ class LocalMinerRuntime(
         completed.await()
     }
 
-    fun refreshInventory() {
-        enqueueCoalesced(RuntimeCommand.RefreshInventory)
-    }
+    fun refreshInventory(): Boolean = enqueueCoalesced(RuntimeCommand.RefreshInventory)
 
     private suspend fun revokeBrowserLease() {
         val lease = browserLease ?: return
@@ -1038,10 +1181,10 @@ class LocalMinerRuntime(
         else -> fallback
     }
 
-    private suspend fun scheduleBrowserRenewal(session: StoredTwitchSession) {
+    private suspend fun scheduleBrowserRenewal(session: StoredTwitchSession, record: SessionRecord = SessionRecord(session)) {
         browserRenewalJob?.cancel(); browserRenewalJob = null
         tvRenewal = null
-        if (session.capabilities.renewal == "refresh_token") { scheduleTvRenewal(session); return }
+        if (session.capabilities.renewal == "refresh_token") { scheduleTvRenewal(session, record); return }
         val context = session.browserContext ?: return
         val cookie = context.sdkCookie
         browserLease = context.browserLease
@@ -1054,22 +1197,30 @@ class LocalMinerRuntime(
             renew == null -> BrowserRenewalNotice.ServiceDisabled
             else -> BrowserRenewalNotice.Waiting
         }
+        val wake = CoroutineChannel<Unit>(CoroutineChannel.CONFLATED)
+        val checks = requireNotNull(validation)
+        if (notice == BrowserRenewalNotice.Waiting) {
+            browserWake = wake
+            _snapshot.update { it.copy(health = it.health.copy(nextRenewalAt = maxOf(now(), context.renewAt()))) }
+        }
         val expiry = RuntimeCommand.BrowserRenewalUpdate(generation, notice, proofExpired = true)
         val alreadyExpired = !now().isBefore(context.usableUntil)
         if (alreadyExpired) handleBrowserRenewalUpdate(expiry)
         browserRenewalJob = scope.launch(RuntimeOperationGuard { generation == sessionGeneration && !shuttingDown }) {
             // Renewal can be running or backing off when the current proof reaches its deadline.
             if (!alreadyExpired) launch {
-                delay(Duration.between(now(), context.usableUntil).toMillis() + 1)
+                waitUntil(context.usableUntil, clock)
                 runtimeCommands.send(expiry)
             }
             if (renew == null || notice != BrowserRenewalNotice.Waiting) return@launch
-            delay(Duration.between(now(), context.expiresAt.minusSeconds(300)).toMillis()
-                .coerceAtLeast(browserRenewalMinimumDelay.toMillis()))
+            delay(browserRenewalMinimumDelay.toMillis())
+            waitUntil(context.renewAt(), clock, wake)
+            var candidate: BrowserSessionContext? = null
             var retry = 15_000L
             var pendingSave: StoredTwitchSession? = null
             while (isActive && generation == sessionGeneration && !shuttingDown) {
                 try {
+                    updateRenewal(generation, null, true)
                     val pending = pendingSave
                     if (pending != null && now().isBefore(requireNotNull(pending.browserContext).usableUntil)) {
                         commitRenewal(generation, pending)
@@ -1078,28 +1229,34 @@ class LocalMinerRuntime(
                     pendingSave = null
                     // OAuth identity must be proven before any owned browser bootstrap, including
                     // restoration after the SDK cookie and integrity proof have both expired.
-                    val identity = withTimeoutOrNull(15_000) { twitchApiClient.validateSession(session) }
-                        ?: error("Browser renewal identity validation timed out.")
-                    currentCoroutineContext().ensureActive()
-                    ensureCurrentOperation()
-                    require(identity.userId == session.userId && identity.clientId == context.headers["client-id"])
-                    val refreshed = withTimeoutOrNull(180_000) { renew(context, session.userId) }
-                        ?: error("Browser renewal timed out.")
-                    currentCoroutineContext().ensureActive()
-                    ensureCurrentOperation()
-                    refreshed.requireFresh(now())
-                    require((if (cookie != null) refreshed.sdkCookie?.expiresAt?.isAfter(cookie.expiresAt) == true
-                        else refreshed.browserLease == context.browserLease && refreshed.sdkCookie == null) &&
-                        refreshed.expiresAt > context.expiresAt &&
-                        refreshed.capturedAt > context.capturedAt &&
-                        refreshed.headers["client-integrity"] != context.headers["client-integrity"] &&
-                        (cookie == null || refreshed.headers - "client-integrity" == context.headers - "client-integrity") &&
-                        refreshed.accessToken == context.accessToken && refreshed.deviceId == context.deviceId)
+                    val refreshed = candidate?.takeIf { now() < it.usableUntil } ?: run {
+                        val identity = checks.check(preflight = true)
+                        ensureCurrentOperation()
+                        require(identity.userId == session.userId && identity.clientId == context.headers["client-id"])
+                        val issued = withTimeoutOrNull(180_000) { renew(context, session.userId) }
+                            ?: error("Browser renewal timed out.")
+                        currentCoroutineContext().ensureActive()
+                        ensureCurrentOperation()
+                        issued.requireFresh(now())
+                        val validMode = if (cookie != null) {
+                            issued.sdkCookie?.expiresAt?.isAfter(cookie.expiresAt) == true &&
+                                issued.headers - "client-integrity" == context.headers - "client-integrity"
+                        } else {
+                            issued.browserLease == context.browserLease || (issued.sdkCookie != null && context.browserLease != null &&
+                                settingsRepository.settings.value.upgradeRetainedBrowser)
+                        }
+                        require(validMode && issued.expiresAt > context.expiresAt && issued.capturedAt > context.capturedAt &&
+                            issued.headers["client-integrity"] != context.headers["client-integrity"] &&
+                            issued.accessToken == context.accessToken && issued.deviceId == context.deviceId)
+                        candidate = issued
+                        issued
+                    }
                     val validated = withTimeoutOrNull(180_000) { twitchApiClient.validateBrowserContext(refreshed) }
-                        ?: error("Browser renewal validation timed out.")
+                        ?: throw java.io.IOException("Browser renewal validation timed out.")
                     currentCoroutineContext().ensureActive()
                     ensureCurrentOperation()
-                    require(validated.userId == session.userId)
+                    require(validated.userId == session.userId && validated.accessToken == refreshed.accessToken &&
+                        validated.browserContext?.toJson() == refreshed.toJson())
                     refreshed.requireFresh(now())
                     pendingSave = validated
                     commitRenewal(generation, validated)
@@ -1107,6 +1264,7 @@ class LocalMinerRuntime(
                 } catch (error: CancellationException) { throw error }
                 catch (error: Throwable) {
                     if (generation != sessionGeneration || shuttingDown) return@launch
+                    if (error !is Exception || !temporaryBrowserFailure(error)) candidate = null
                     if (error is BrowserLeaseUnavailableException) {
                         runtimeCommands.send(RuntimeCommand.BrowserRenewalUpdate(generation, BrowserRenewalNotice.BrowserMissing))
                         return@launch
@@ -1117,8 +1275,9 @@ class LocalMinerRuntime(
                     }
                     // No upstream bodies, seed values or browser diagnostics enter public state/logs.
                     val problem = if (error is BrowserServiceUnavailableException) BrowserRenewalNotice.ServiceUnreachable else BrowserRenewalNotice.Retrying
-                    runtimeCommands.send(RuntimeCommand.BrowserRenewalUpdate(generation, problem, retryAt = now().plusMillis(retry)))
-                    delay(retry)
+                    val wait = maxOf(retry, ((error as? TwitchApiException)?.retryAfterSeconds ?: 0) * 1000)
+                    runtimeCommands.send(RuntimeCommand.BrowserRenewalUpdate(generation, problem, retryAt = now().plusMillis(wait)))
+                    delay(wait)
                     retry = (retry * 2).coerceAtMost(300_000)
                 }
             }
@@ -1142,6 +1301,7 @@ class LocalMinerRuntime(
         }
         _snapshot.update { current ->
             val updated = current.copy(
+                health = if (command.proofExpired) current.health else current.health.copy(nextRenewalAt = retryAt, renewing = false),
                 account = current.account.copy(browserRenewalNotice = notice, browserProofExpired = pause || current.account.browserProofExpired,
                     browserRetryAt = retryAt),
                 error = notice.message, lastUpdate = now(),
@@ -1159,55 +1319,119 @@ class LocalMinerRuntime(
         }
     }
 
-    private class TvRenewalRequest(val generation: Long) {
-        val wake = CompletableDeferred<Unit>()
-        @Volatile var reconnectRequired = false
-        @Volatile var exchangeStarted = false
+    private fun updateRenewal(generation: Long, next: Instant?, running: Boolean = false) {
+        _snapshot.update {
+            if (generation != sessionGeneration || shuttingDown) it
+            else it.copy(health = it.health.copy(nextRenewalAt = next, renewing = running))
+        }
     }
 
-    private fun scheduleTvRenewal(session: StoredTwitchSession) {
+    private class TvRenewalRequest(val generation: Long, expiry: Instant?) {
+        private val signal = CoroutineChannel<Unit>(CoroutineChannel.CONFLATED)
+        @Volatile var reconnectRequired = false
+        @Volatile private var deadline = expiry?.minusSeconds(300)
+        @Volatile private var urgent = false
+
+        fun wake() { urgent = true; signal.trySend(Unit) }
+
+        fun updateDeadline(expiry: Instant) {
+            val earlier = expiry.minusSeconds(300)
+            if (earlier < (deadline ?: Instant.MAX)) {
+                deadline = earlier
+                signal.trySend(Unit)
+            }
+        }
+
+        suspend fun await(clock: () -> Instant, scheduled: (Instant?) -> Unit) {
+            while (!urgent) {
+                val next = deadline
+                scheduled(next)
+                if (next == null) signal.receive()
+                else if (next <= clock()) return
+                else waitUntil(next, clock, signal)
+            }
+        }
+    }
+
+    private fun scheduleTvRenewal(session: StoredTwitchSession, record: SessionRecord = SessionRecord(session)) {
         if (shuttingDown || session.refreshToken == null) return
         val generation = sessionGeneration
-        val request = TvRenewalRequest(generation)
+        val request = TvRenewalRequest(generation, _snapshot.value.health.oauthExpiresAt ?: session.tokenExpiresAt)
         tvRenewal = request
         browserRenewalJob = scope.launch(RuntimeOperationGuard { generation == sessionGeneration && !shuttingDown }) {
-            // An early validation 401 wakes the scheduled rotation, including an undated session.
-            // A later 401 can only signal this same operation, even after an ambiguous exchange.
-            val expiresAt = session.tokenExpiresAt
-            if (expiresAt == null) request.wake.await()
-            else withTimeoutOrNull(Duration.between(now(), expiresAt.minusSeconds(300)).toMillis().coerceAtLeast(1000)) {
-                request.wake.await()
+            if (record.rotating && record.candidate == null) {
+                tvRenewalNeedsLogin(request, "A previous TV exchange could not be confirmed. Request a new TV code.")
+                return@launch
             }
-            // A successful rotation is held while validation/storage retry; never spend its predecessor again.
-            val candidate = try {
-                var rotated: StoredTwitchSession? = null
+            var rotated = record.candidate
+            var saved = rotated != null
+            if (rotated == null) {
+                if (record.retryAt == null) request.await(clock) { updateRenewal(generation, it) }
+                else {
+                    updateRenewal(generation, record.retryAt)
+                    waitUntil(record.retryAt, clock)
+                }
+                // Avoid a tight grant loop if Twitch advertises very short lifetimes.
+                session.renewedAt?.takeIf { it <= now() }?.plusSeconds(30)?.takeIf { it > now() }?.let {
+                    updateRenewal(generation, it)
+                    waitUntil(it, clock)
+                }
                 var backoffSeconds = 5L
                 while (rotated == null) {
                     ensureCurrentOperation()
-                    request.exchangeStarted = true
-                    try { rotated = twitchApiClient.refreshTvSession(session) }
+                    updateRenewal(generation, null, true)
+                    // No send until the marker has replaced the accepted-only envelope atomically.
+                    try { secureSessionStore.checkpointTv(SessionRecord(session, rotating = true)) }
+                    catch (_: Exception) {
+                        val retry = now().plusSeconds(60)
+                        updateRenewal(generation, retry)
+                        _snapshot.update { it.copy(error = "Cannot save TV rotation state. Check data storage. Retrying before sending.") }
+                        delay(60_000)
+                        continue
+                    }
+                    ensureCurrentOperation()
+                    try {
+                        rotated = twitchApiClient.refreshTvSession(session)
+                    } catch (error: CancellationException) { throw error }
                     catch (deferred: TvRefreshDeferredException) {
-                        request.exchangeStarted = false
+                        ensureCurrentOperation()
                         val wait = Duration.ofSeconds(maxOf(backoffSeconds, deferred.retryAfterSeconds))
+                        val retryAt = now().plus(wait)
+                        try { secureSessionStore.checkpointTv(SessionRecord(session, retryAt = retryAt)) }
+                        catch (_: Exception) {
+                            tvRenewalNeedsLogin(request, "TV exchange was deferred but storage is unavailable. Check storage and reconnect.")
+                            return@launch
+                        }
+                        updateRenewal(generation, retryAt)
                         updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) {
                             it.copy(account = it.account.copy(statusText = "TV renewal will retry in ${wait.runtimeLabel()}"))
                         }
                         delay(wait.toMillis())
                         backoffSeconds = (backoffSeconds * 2).coerceAtMost(300)
+                    } catch (_: Throwable) {
+                        ensureCurrentOperation()
+                        tvRenewalNeedsLogin(request, "Twitch could not confirm the TV renewal. Reconnect with a new TV code or browser login.")
+                        return@launch
                     }
                 }
-                rotated
             }
-            catch (error: CancellationException) { throw error }
-            catch (_: Throwable) {
-                ensureCurrentOperation()
-                tvRenewalNeedsLogin(request, "Twitch could not confirm the TV renewal. Reconnect with a new TV code or browser login.")
-                return@launch
-            }
+            val candidate = rotated
             var retry = 15_000L
             while (isActive && generation == sessionGeneration && !shuttingDown) {
+                updateRenewal(generation, null, true)
                 try {
-                    require(candidate.userId == session.userId && candidate.clientId == session.clientId && candidate.deviceId == session.deviceId)
+                    ensureCurrentOperation()
+                    if (candidate.userId != session.userId || candidate.clientId != session.clientId ||
+                        candidate.deviceId != session.deviceId || candidate.browserContext != null ||
+                        candidate.refreshToken.isNullOrBlank() || candidate.refreshToken == session.refreshToken ||
+                        candidate.tokenExpiresAt?.isAfter(now()) == false) {
+                        tvRenewalNeedsLogin(request, "TV replacement identity or expiry could not be verified. Request a new code.")
+                        return@launch
+                    }
+                    if (!saved) {
+                        secureSessionStore.checkpointTv(SessionRecord(session, rotating = true, candidate = candidate))
+                        saved = true
+                    }
                     twitchApiClient.validateDropsAccess(candidate)
                     ensureCurrentOperation()
                     commitRenewal(generation, candidate)
@@ -1215,16 +1439,18 @@ class LocalMinerRuntime(
                 } catch (error: CancellationException) { throw error }
                 catch (error: Throwable) {
                     ensureCurrentOperation()
-                    if (candidate.tokenExpiresAt?.isAfter(now()) == false ||
-                        (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken)) {
+                    if (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken) {
                         tvRenewalNeedsLogin(request, "The renewed TV sign-in expired. Request a new TV code or use browser login.")
                         return@launch
                     }
+                    val wait = maxOf(retry, ((error as? TwitchApiException)?.retryAfterSeconds ?: 0) * 1000)
+                    updateRenewal(generation, now().plusMillis(wait))
                     updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) { it.copy(
-                        account = it.account.copy(statusText = "TV renewal validation pending; retrying with credentials preserved"),
-                        error =
-                        "TV rotation validation/storage failed: ${app.twitchdockdrops.security.SafeText.diagnostic(error.message ?: "unavailable")}. Existing credentials preserved.") }
-                    delay(retry); retry = (retry * 2).coerceAtMost(300_000)
+                        account = it.account.copy(statusText = "TV renewal validation pending. Retrying with credentials preserved."),
+                        error = if (saved) "TV verification or save failed. Check Twitch inventory access and local storage."
+                            else "Cannot save the replacement TV credentials. Check storage before restarting.") }
+                    delay(wait)
+                    retry = (retry * 2).coerceAtMost(300_000)
                 }
             }
         }
@@ -1232,6 +1458,7 @@ class LocalMinerRuntime(
 
     private suspend fun tvRenewalNeedsLogin(request: TvRenewalRequest, message: String) {
         request.reconnectRequired = true
+        updateRenewal(request.generation, null)
         updateSnapshot(_snapshot.value.phase, _snapshot.value.currentTask) {
             val state = if (it.account.state == LoginState.Renewing) LoginState.Expired else it.account.state
             it.copy(account = it.account.copy(state = state, statusText = "TV renewal needs reconnection", reconnectRequired = true), error = message)
@@ -1249,11 +1476,12 @@ class LocalMinerRuntime(
             command.completed.complete(Unit)
             return
         }
+        val renewed = command.session.copy(renewedAt = now())
         // Storage failure leaves the current session and mining work intact; the issuer retries.
         try {
             command.session.browserContext?.requireFresh(now())
             check(command.session.tokenExpiresAt?.isAfter(now()) != false)
-            secureSessionStore.saveTwitchSession(command.session)
+            secureSessionStore.saveTwitchSession(renewed)
         } catch (_: Throwable) {
             command.completed.completeExceptionally(IllegalStateException(
                 "Renewed Twitch session could not be saved. Saved credentials were preserved."))
@@ -1262,7 +1490,8 @@ class LocalMinerRuntime(
         cancelForBrowserAuthentication()
         clearBrowserAdmission()
         val recovering = _snapshot.value.account.browserRenewalNotice != null
-        installAuthenticatedSession(command.session)
+        if (browserLease != renewed.browserContext?.browserLease) revokeBrowserLease()
+        installAuthenticatedSession(renewed)
         if (recovering) appendActivity(RuntimePhase.Idle, "Twitch browser access restored")
         command.completed.complete(Unit)
     }
@@ -1274,6 +1503,14 @@ class LocalMinerRuntime(
     ) {
         val settings = settingsRepository.settings.first()
         awaitUsableNetwork()
+        ensureCurrentInventoryRefresh(expectedSessionGeneration, refreshGeneration)
+        // Share startup validation with the independent timer. Do not race a known 401
+        // with a stopped inventory request. Inconclusive checks retain the saved account.
+        try { validation?.check() }
+        catch (error: CancellationException) { throw error }
+        catch (error: Exception) {
+            if (error is TwitchApiException && error.type == TwitchApiErrorType.InvalidToken) return
+        }
         ensureCurrentInventoryRefresh(expectedSessionGeneration, refreshGeneration)
         updateSnapshot(RuntimePhase.LoadingInventory, "Loading Twitch drops inventory")
         val campaignLoad = loadCampaigns(
@@ -1306,20 +1543,10 @@ class LocalMinerRuntime(
                 error = campaignLoad.warning,
             )
         }
-        // Older sessions have no cached username. Enrich presentation without making
-        // inventory availability depend on an additional successful Twitch request.
-        if (_snapshot.value.account.username == null) {
-            val identity = runCatchingCancellable { twitchApiClient.validateSession(session) }
-            ensureCurrentInventoryRefresh(expectedSessionGeneration, refreshGeneration)
-            identity.exceptionOrNull()?.throwIfInvalidToken()
-            identity.getOrNull()?.takeIf { it.userId == session.userId }?.username?.let { username ->
-                updateAccountUsername(session.userId, username)
-            }
-        }
     }
 
     private suspend fun reportInventoryRefreshFailure(error: Throwable) {
-        val message = error.message ?: "Unable to load Twitch inventory."
+        val message = error.safeFailure("Unable to load Twitch inventory.")
         updateSnapshot(RuntimePhase.Error, "Inventory refresh failed") {
             it.copy(error = message)
         }
@@ -1445,6 +1672,8 @@ class LocalMinerRuntime(
         var consecutiveProgressFailures = 0
         val unconfirmedSessionProbe = UnconfirmedSessionProbe()
         var probeChannel: Pair<Long, String?>? = null
+        // One bounded checkpoint for the uninterrupted watch, independent of inventory passes.
+        var supervision: WatchSupervision? = null
         while (currentCoroutineContext().isActive) {
             ensureCurrentMiningRun(expectedSessionGeneration, runGeneration)
             awaitUsableNetwork()
@@ -1465,7 +1694,7 @@ class LocalMinerRuntime(
             settings = campaignLoad.settings
             if (campaignLoad.failure != null) {
                 inventoryFailures += 1
-                val retryDelay = RuntimeRetryBackoff.delayFor(inventoryFailures)
+                val retryDelay = maxOf(RuntimeRetryBackoff.delayFor(inventoryFailures), Duration.ofSeconds(campaignLoad.retryAfter ?: 0))
                 updateSnapshot(RuntimePhase.Error, "Inventory unavailable; retrying") {
                     it.copy(
                         campaigns = markSelected(campaignLoad.campaigns, settings),
@@ -1487,7 +1716,7 @@ class LocalMinerRuntime(
             ensureCurrentMiningRun(expectedSessionGeneration, runGeneration)
             val inventoryLoadedAt = now()
             val inventoryRefreshAt = inventoryLoadedAt.plus(
-                if (campaignSnapshot.any { it.awaitingTvClaimEvidence() }) Duration.ofMinutes(1)
+                if (dropClaimHandler.paused || campaignSnapshot.any { it.awaitingTvClaimEvidence() }) Duration.ofMinutes(1)
                 else Duration.ofMinutes(settings.inventoryRefreshMinutes.toLong()),
             )
             val selectedWork = try {
@@ -1498,7 +1727,8 @@ class LocalMinerRuntime(
                 )
             } catch (error: ChannelDiscoveryUnavailableException) {
                 channelDiscoveryFailures += 1
-                val retryDelay = RuntimeRetryBackoff.delayFor(channelDiscoveryFailures)
+                val retryDelay = maxOf(RuntimeRetryBackoff.delayFor(channelDiscoveryFailures),
+                    Duration.ofSeconds((error.cause as? TwitchApiException)?.retryAfterSeconds ?: 0))
                 updateSnapshot(RuntimePhase.Error, "Channel discovery unavailable; retrying") {
                     it.copy(
                         campaigns = markSelected(campaignSnapshot, settings),
@@ -1558,8 +1788,12 @@ class LocalMinerRuntime(
                 inventoryRefreshAt,
                 dropClaimHandler.nextRetryAt(),
             )
-            var unlinkedProgressProbe = currentCampaign.startUnlinkedProgressProbe(settings, now())
-            var linkedProgressProbe = currentCampaign.startLinkedProgressProbe(settings, now())
+            fun identity() = WatchIdentity(session.userId, currentCampaign.id, currentDropId,
+                currentChannel.id, currentChannel.broadcastId, currentCampaign.canProbeAccount)
+            val prior = supervision?.takeIf { it.identity == identity() }
+            if (prior == null) supervision = null
+            var unlinkedProgressProbe = prior?.unlinked ?: currentCampaign.startUnlinkedProgressProbe(settings, now())
+            var linkedProgressProbe = prior?.linked ?: currentCampaign.startLinkedProgressProbe(settings, now())
             if (unlinkedProgressProbe != null) {
                 appendActivity(
                     RuntimePhase.Watching,
@@ -1574,7 +1808,8 @@ class LocalMinerRuntime(
             }
             var consecutiveRejectedWatchEvents = 0
             var transientWatchFailures = 0
-            var watchConfigurationRenewals = 0
+            var watchConfigurationRenewals = prior?.recoveries ?: 0
+            var supervised = identity()
             var nextWatchAt = now()
             var nextHigherPriorityCheckAt = RuntimeTemporalSchedule.nextPromotionDeadline(
                 campaignSnapshot, now(), higherPriorityCheckInterval,
@@ -1842,6 +2077,7 @@ class LocalMinerRuntime(
                     )
                     if (currentChannel.broadcastId != statusApplication.currentChannel.broadcastId) {
                         unconfirmedSessionProbe.reset()
+                        watchConfigurationRenewals = 0
                         unlinkedProgressProbe = currentCampaign.startUnlinkedProgressProbe(settings, now())
                         linkedProgressProbe = currentCampaign.startLinkedProgressProbe(settings, now())
                     }
@@ -2030,127 +2266,21 @@ class LocalMinerRuntime(
                 )
                 consecutiveProgressFailures = reporting.first
                 if (reporting.second) break
-                val probe = unlinkedProgressProbe
-                var watchAgainImmediately = false
-                var abandonStalledChannel = false
-                if (probe != null && progressRefresh.observation.isConfirmed) {
-                    when (val result = probe.observe(currentCampaign, settings, now())) {
-                        is UnlinkedProgressProbeResult.Continue -> {
-                            unlinkedProgressProbe = result.probe
-                            if (result.progressDetectedNow) {
-                                watchConfigurationRenewals = 0
-                                appendActivity(
-                                    RuntimePhase.Watching,
-                                    "Unlinked progress detected",
-                                    "${currentCampaign.gameName} progress increased; continuous supervision remains active.",
-                                )
-                            }
-                        }
-
-                        is UnlinkedProgressProbeResult.Stalled -> {
-                            when (ProgressRecoveryPolicy.afterConfirmedStall(watchConfigurationRenewals)) {
-                                ProgressRecoveryAction.RenewWatchConfiguration -> {
-                                    ensureCurrentOperation()
-                                    watchConfigurationRenewals += 1
-                                    twitchApiClient.invalidateWatchConfiguration(currentChannel.id)
-                                    unlinkedProgressProbe = UnlinkedProgressProbe.start(
-                                        currentCampaign,
-                                        settings,
-                                        now(),
-                                        progressDetected = result.progressHadBeenDetected,
-                                    )
-                                    watchAgainImmediately = true
-                                    appendActivity(
-                                        RuntimePhase.Watching,
-                                        "Refreshing stale watch configuration",
-                                        "No confirmed unlinked progress for ${result.elapsedLabel}; retrying ${currentChannel.name} with fresh Twitch configuration.",
-                                    )
-                                }
-
-                                ProgressRecoveryAction.AbandonChannel -> {
-                                    ensureCurrentOperation()
-                                    failedChannelSkips[currentChannel.id] = result.checkedAt
-                                    abandonStalledChannel = true
-                                    updateSnapshot(RuntimePhase.Idle, "Trying another channel after stalled progress") {
-                                        it.copy(
-                                            channels = channels.map { channel -> channel.copy(watching = false) },
-                                            currentChannel = null,
-                                            error = null,
-                                        )
-                                    }
-                                    appendActivity(
-                                        RuntimePhase.Idle,
-                                        "Unlinked progress remained stalled",
-                                        "${currentChannel.name} made no confirmed progress after a fresh watch configuration; trying another channel or campaign.",
-                                    )
-                                }
-                            }
-                        }
-                    }
+                if (supervised != identity()) {
+                    supervised = identity()
+                    unlinkedProgressProbe = currentCampaign.startUnlinkedProgressProbe(settings, now())
+                    linkedProgressProbe = currentCampaign.startLinkedProgressProbe(settings, now())
+                    watchConfigurationRenewals = 0
                 }
-                if (abandonStalledChannel) {
-                    break
-                }
-
-                val linkedProbe = linkedProgressProbe
-                if (
-                    probe == null &&
-                    linkedProbe != null &&
-                    progressRefresh.observation.isConfirmed
-                ) {
-                    when (val result = linkedProbe.observe(currentCampaign, settings, now())) {
-                        is LinkedProgressProbeResult.Continue -> {
-                            linkedProgressProbe = result.probe
-                            if (result.progressDetectedNow) {
-                                watchConfigurationRenewals = 0
-                                appendActivity(
-                                    RuntimePhase.Watching,
-                                    if (currentCampaign.publicCatalog && !currentCampaign.linkStatusKnown) "Account drop progress confirmed" else "Linked drop progress confirmed",
-                                    "${currentCampaign.gameName} is continuing to earn progress.",
-                                )
-                            }
-                        }
-
-                        is LinkedProgressProbeResult.Stalled -> {
-                            when (ProgressRecoveryPolicy.afterConfirmedStall(watchConfigurationRenewals)) {
-                                ProgressRecoveryAction.RenewWatchConfiguration -> {
-                                    ensureCurrentOperation()
-                                    watchConfigurationRenewals += 1
-                                    twitchApiClient.invalidateWatchConfiguration(currentChannel.id)
-                                    linkedProgressProbe = currentCampaign.startLinkedProgressProbe(settings, now())
-                                    watchAgainImmediately = true
-                                    appendActivity(
-                                        RuntimePhase.Watching,
-                                        "Refreshing stale watch configuration",
-                                        "No confirmed progress for ${result.elapsedLabel}; retrying ${currentChannel.name} with fresh Twitch configuration.",
-                                    )
-                                }
-
-                                ProgressRecoveryAction.AbandonChannel -> {
-                                    ensureCurrentOperation()
-                                    failedChannelSkips[currentChannel.id] = result.checkedAt
-                                    updateSnapshot(RuntimePhase.Idle, "Trying another channel after stalled progress") {
-                                        it.copy(
-                                            channels = channels.map { channel -> channel.copy(watching = false) },
-                                            currentChannel = null,
-                                            error = null,
-                                        )
-                                    }
-                                    appendActivity(
-                                        RuntimePhase.Idle,
-                                        "Linked progress remained stalled",
-                                        "${currentChannel.name} made no confirmed progress after a fresh watch configuration; trying another channel.",
-                                    )
-                                    abandonStalledChannel = true
-                                }
-                            }
-                            if (abandonStalledChannel) {
-                                break
-                            }
-                        }
-                    }
-                }
-
+                val before = WatchSupervision(supervised, unlinkedProgressProbe, linkedProgressProbe, watchConfigurationRenewals)
+                val checked = if (progressRefresh.observation.isConfirmed)
+                    superviseProgress(before, currentCampaign, currentChannel, channels, settings) ?: break
+                else before
+                supervision = checked
+                unlinkedProgressProbe = checked.unlinked
+                linkedProgressProbe = checked.linked
+                watchConfigurationRenewals = checked.recoveries
+                val watchAgainImmediately = checked.recheck
                 if (currentCampaign.awaitingTvClaimEvidence()) {
                     // CurrentDrop can finish a reward before Inventory exposes its claim instance.
                     // Refresh through the normal guarded loader; do not synthesize a TV claim ID.
@@ -2249,7 +2379,54 @@ class LocalMinerRuntime(
                 )
             }
             higherPriorityCheck?.cancelAndJoin()
+            if (supervised != identity() || currentChannel.id in failedChannelSkips) supervision = null
         }
+    }
+
+    private suspend fun superviseProgress(
+        watch: WatchSupervision, campaign: Campaign, channel: Channel, channels: List<Channel>, settings: AppSettings,
+    ): WatchSupervision? {
+        val time = now()
+        val probe = watch.unlinked
+        val observed = campaign.onlyObservedDrop(watch.identity.drop)
+        val elapsed = if (probe != null) {
+            when (val result = probe.observe(observed, settings, time)) {
+                is UnlinkedProgressProbeResult.Continue -> {
+                    if (result.progressDetectedNow) appendActivity(RuntimePhase.Watching, "Unlinked progress detected",
+                        "${campaign.gameName} progress increased. Continuous supervision remains active.")
+                    return watch.copy(unlinked = result.probe, recoveries = if (result.progressDetectedNow) 0 else watch.recoveries)
+                }
+                is UnlinkedProgressProbeResult.Stalled -> result.elapsedLabel
+            }
+        } else {
+            val linked = watch.linked ?: return watch
+            when (val result = linked.observe(observed, settings, time)) {
+                is LinkedProgressProbeResult.Continue -> {
+                    if (result.progressDetectedNow) appendActivity(RuntimePhase.Watching,
+                        if (campaign.publicCatalog && !campaign.linkStatusKnown) "Account drop progress confirmed" else "Linked drop progress confirmed",
+                        "${campaign.gameName} is continuing to earn progress.")
+                    return watch.copy(linked = result.probe, recoveries = if (result.progressDetectedNow) 0 else watch.recoveries)
+                }
+                is LinkedProgressProbeResult.Stalled -> result.elapsedLabel
+            }
+        }
+        ensureCurrentOperation()
+        if (ProgressRecoveryPolicy.afterConfirmedStall(watch.recoveries) == ProgressRecoveryAction.RenewWatchConfiguration) {
+            twitchApiClient.invalidateWatchConfiguration(channel.id)
+            appendActivity(RuntimePhase.Watching, "Refreshing stale watch configuration",
+                "No confirmed progress for $elapsed. Retrying ${channel.name} with fresh Twitch configuration.")
+            return watch.copy(
+                unlinked = probe?.let { UnlinkedProgressProbe.start(observed, settings, time, it.progressDetected) },
+                linked = watch.linked?.let { LinkedProgressProbe.start(observed, settings, time) }, recoveries = watch.recoveries + 1, recheck = true,
+            )
+        }
+        failedChannelSkips[channel.id] = time
+        updateSnapshot(RuntimePhase.Idle, "Trying another channel after stalled progress") {
+            it.copy(channels = channels.map { item -> item.copy(watching = false) }, currentChannel = null, error = null)
+        }
+        appendActivity(RuntimePhase.Idle, if (probe != null) "Unlinked progress remained stalled" else "Linked progress remained stalled",
+            "${channel.name} made no confirmed progress after a fresh watch configuration. Trying another channel.")
+        return null
     }
 
     private suspend fun validateMiningSession(
@@ -2262,7 +2439,7 @@ class LocalMinerRuntime(
             ensureCurrentMiningRun(expectedSessionGeneration, runGeneration)
             awaitUsableNetwork()
             val validation = runCatchingCancellable {
-                twitchApiClient.validateSession(session)
+                validation?.check() ?: twitchApiClient.validateSession(session)
             }
             ensureCurrentMiningRun(expectedSessionGeneration, runGeneration)
             if (validation.isSuccess) {
@@ -2274,10 +2451,11 @@ class LocalMinerRuntime(
             val error = validation.exceptionOrNull() ?: continue
             error.throwIfInvalidToken()
             validationFailures += 1
-            val retryDelay = RuntimeRetryBackoff.delayFor(validationFailures)
+            val retryDelay = maxOf(RuntimeRetryBackoff.delayFor(validationFailures),
+                Duration.ofSeconds((error as? TwitchApiException)?.retryAfterSeconds ?: 0))
             updateSnapshot(RuntimePhase.Error, "Unable to validate Twitch session") {
                 it.copy(
-                    error = "${error.message ?: "Twitch validation failed"} Retrying in ${retryDelay.runtimeLabel()}.",
+                    error = "${error.safeFailure("Twitch validation failed")} Retrying in ${retryDelay.runtimeLabel()}.",
                 )
             }
             delay(retryDelay.toMillis())
@@ -2342,7 +2520,7 @@ class LocalMinerRuntime(
             error?.throwIfInvalidToken()
             appendDebug(
                 "Unable to refresh live status for ${currentChannel.name}: " +
-                    (error?.message ?: "channel lookup failed"),
+                    (error?.safeFailure("channel lookup failed") ?: "channel lookup failed"),
             )
             return ChannelStatusApplication(currentChannel, channels)
         }
@@ -2620,7 +2798,8 @@ class LocalMinerRuntime(
             updateSnapshot(RuntimePhase.FindingChannel, "Finding eligible live channels")
             val channels = try {
                 loadChannels(session, candidate, followedChannels)
-            } catch (_: ChannelDiscoveryUnavailableException) {
+            } catch (error: ChannelDiscoveryUnavailableException) {
+                if ((error.cause as? TwitchApiException)?.httpStatus == 429) throw error
                 appendDebug("Selection skipped ${candidate.gameName}: channel discovery failed; trying the next candidate.")
                 continue
             }
@@ -2671,6 +2850,7 @@ class LocalMinerRuntime(
                 } catch (error: Throwable) {
                     ensureCurrentOperation()
                     error.throwIfInvalidToken()
+                    if (error is TwitchApiException && error.httpStatus == 429) return null
                     appendDebug("Background promotion check skipped ${candidate.gameName}: candidate lookup failed.")
                     continue
                 }
@@ -2709,23 +2889,31 @@ class LocalMinerRuntime(
                 throw CancellationException("Inventory failure was superseded by a newer runtime operation.")
             }
             error.throwIfInvalidToken()
-            val message = error.message ?: "Unable to load Twitch inventory."
+            val message = error.safeFailure("Unable to load Twitch inventory.")
             _snapshot.update { it.copy(rewardCampaignsAvailable = false,
                 rewardCampaignsStatus = if (session.capabilities.openRewardCampaigns) "unavailable" else "unsupported",
                 inventoryComplete = false, inventoryStatus = message) }
             appendActivity(RuntimePhase.Error, "Inventory fetch failed", message)
             return CampaignLoadResult(
-                campaigns = previousCampaigns,
+                campaigns = previousCampaigns.map { it.asStale() },
                 settings = settings,
                 failure = message,
+                retryAfter = (error as? TwitchApiException)?.retryAfterSeconds,
             )
         }
         if (!isCurrent()) {
             throw CancellationException("Inventory result was superseded by a newer runtime operation.")
         }
         ensureCurrentOperation()
-        claimHistory.reconcile(session.userId, loaded.campaigns)
-        val previousUnlinked = previousCampaigns.filter { it.unlinkedForClaims }.mapTo(mutableSetOf()) { it.id }
+        dropClaimHandler.reconcile(session.userId, loaded.campaigns)
+        ensureCurrentOperation()
+        for (campaign in loaded.campaigns) {
+            if (!campaign.accountStateUsable || !campaign.linkStatusKnown) continue
+            if (!campaign.linked) {
+                unlinked.add(campaign.id)
+                if (unlinked.size > 2000) unlinked.remove(unlinked.first())
+            } else if (campaign.drops.isNotEmpty()) unlinked.remove(campaign.id)
+        }
         val campaigns = (if (loaded.publicCatalog) {
             com.nathan.twitchdropsminer.android.data.twitch.retainTvInventory(previousCampaigns, loaded, now())
         } else if (loaded.isPartial) {
@@ -2734,7 +2922,7 @@ class LocalMinerRuntime(
             loaded.campaigns
         }).map { campaign ->
             // A partial account reading cannot release an earlier claim deferral.
-            if (!campaign.linkStatusKnown && campaign.id in previousUnlinked) campaign.copy(previouslyUnlinked = true)
+            if (!campaign.linkStatusKnown && campaign.id in unlinked) campaign.copy(previouslyUnlinked = true)
             else campaign
         }
         // This guarded inventory operation is the only source of display-only rewards.
@@ -2748,7 +2936,9 @@ class LocalMinerRuntime(
                     if (loaded.rewardCampaignsAvailable) "available" else "unavailable",
                 inventorySource = if (loaded.publicCatalog) "twitch_public_catalog" else "twitch",
                 inventoryComplete = !loaded.isPartial,
-                inventoryStatus = loaded.diagnostics.joinToString("; ").take(768).ifBlank { null },
+                inventoryStatus = loaded.diagnostics.joinToString("; ").take(768).ifBlank {
+                    if (loaded.isPartial) "Partial inventory. Last known records are display-only." else null
+                },
                 catalogUpdatedAt = loaded.catalogUpdatedAt,
                 rewardCatalogUpdatedAt = loaded.rewardCatalogUpdatedAt,
             )
@@ -2789,7 +2979,7 @@ class LocalMinerRuntime(
         } catch (error: Throwable) {
             ensureCurrentOperation()
             error.throwIfInvalidToken()
-            val message = error.message ?: "Unable to discover Twitch channels."
+            val message = error.safeFailure("Unable to discover Twitch channels.")
             appendActivity(RuntimePhase.Error, "Channel discovery failed", message)
             throw ChannelDiscoveryUnavailableException(message, error)
         }
@@ -2862,7 +3052,7 @@ class LocalMinerRuntime(
             ensureCurrentOperation()
             if (!isCurrent()) return WatchAttemptResult.Superseded
             error.throwIfInvalidToken()
-            val message = error.message ?: "Twitch watch request failed."
+            val message = error.safeFailure("Twitch watch request failed.")
             appendActivity(RuntimePhase.Error, "Watch event failed", message)
             WatchAttemptResult.Failed(message)
         }
@@ -2957,7 +3147,7 @@ class LocalMinerRuntime(
                 campaigns = campaigns,
                 campaign = campaign,
                 observation = ProgressObservation.Unavailable(
-                    failure.message ?: "Twitch progress could not be checked.",
+                    failure.safeFailure("Twitch progress could not be checked."),
                     malformed = failure is TwitchApiException && failure.type == TwitchApiErrorType.UnexpectedResponse,
                 ),
             )
@@ -2978,7 +3168,7 @@ class LocalMinerRuntime(
             "Progress observation for ${channel.name}: drop ${progress.dropId.take(80)} at ${progress.currentMinutes} minutes.",
         )
         val reportedCampaign = campaigns.singleOrNull { candidate ->
-            candidate.drops.any { drop -> drop.id == progress.dropId }
+            !candidate.stale && candidate.accountStateUsable && candidate.drops.any { drop -> !drop.stale && drop.id == progress.dropId }
         }
         if (reportedCampaign == null) {
             return CampaignProgressRefresh(
@@ -3054,7 +3244,10 @@ class LocalMinerRuntime(
                     result.message ?: "Twitch session expired while claiming a drop.",
                 )
             }
-            campaign
+            if (result.outcome == RuntimeClaimOutcome.WaitingForLink) {
+                unlinked.add(campaign.id)
+                campaign.copy(linked = false, linkStatusKnown = true)
+            } else campaign
         }
         val activeDrop = updatedCampaign.drops.firstOrNull { it.id == drop.id } ?: drop
         updateSnapshot(
@@ -3262,13 +3455,13 @@ class LocalMinerRuntime(
                 channels = it.channels.map { channel -> channel.copy(watching = false) },
                 currentChannel = null,
                 channelSearchInProgress = false,
-                error = error.message ?: "Unexpected local miner failure.",
+                error = if (error is TwitchApiException) error.message else "Unexpected local miner failure.",
             )
         }
         appendActivity(
             RuntimePhase.Error,
             "Local miner stopped after unexpected error",
-            error.message,
+            error.safeFailure("Unexpected local miner failure."),
         )
     }
 
@@ -3294,10 +3487,16 @@ class LocalMinerRuntime(
             guard?.ensureCurrent()
             val updated = transform(current)
             updated.copy(
+                loginAttempt = if (phase in setOf(RuntimePhase.Connecting, RuntimePhase.Authenticating) &&
+                    updated.account.state in setOf(LoginState.LoginRequired, LoginState.Verifying) && task != "Twitch login required") authRunGeneration
+                    else updated.loginAttempt,
                 phase = phase,
                 currentTask = task,
                 lastUpdate = now,
                 dropsClaimedThisSession = dropsClaimedThisSession,
+                claimRevision = claimHistory.revision,
+                claimIssue = if (dropClaimHandler.paused)
+                    "Claims paused. Restore the preserved history file or fix storage permissions. Retrying with inventory." else null,
                 progressStatus = if (phase in setOf(RuntimePhase.Stopped, RuntimePhase.Authenticating)) "not_checked" else updated.progressStatus,
                 progressStatusDetail = if (phase in setOf(RuntimePhase.Stopped, RuntimePhase.Authenticating)) null else updated.progressStatusDetail,
             )
@@ -3312,7 +3511,7 @@ class LocalMinerRuntime(
         val guard = currentCoroutineContext()[RuntimeOperationGuard]
         guard?.ensureCurrent()
         val entry = RuntimeActivity(now(), phase, title, detail)
-        logRepository.append(if (phase == RuntimePhase.Error) "ERROR" else "INFO", entry.toLine())
+        runCatchingCancellable { logRepository.append(if (phase == RuntimePhase.Error) "ERROR" else "INFO", entry.toLine()) }
         guard?.ensureCurrent()
         _snapshot.update {
             guard?.ensureCurrent()
@@ -3325,7 +3524,7 @@ class LocalMinerRuntime(
 
     private suspend fun appendDebug(message: String) {
         if (settingsRepository.settings.value.debugLogging) {
-            logRepository.append("DEBUG", message)
+            runCatchingCancellable { logRepository.append("DEBUG", message) }
         }
     }
 }
@@ -3342,12 +3541,15 @@ private class RuntimeOperationGuard(
     companion object Key : CoroutineContext.Key<RuntimeOperationGuard>
 }
 
+private fun Campaign.onlyObservedDrop(id: String?): Campaign =
+    if (id == null) this else copy(drops = drops.filter { it.id == id })
+
 private fun Campaign.startUnlinkedProgressProbe(
     settings: AppSettings,
     startedAt: Instant,
 ): UnlinkedProgressProbe? =
     if (canTryUnlinkedLocallyAt(startedAt)) {
-        UnlinkedProgressProbe.start(this, settings, startedAt)
+        UnlinkedProgressProbe.start(onlyObservedDrop(watchableDrop(now = startedAt)?.id), settings, startedAt)
     } else {
         null
     }
@@ -3357,7 +3559,7 @@ private fun Campaign.startLinkedProgressProbe(
     startedAt: Instant,
 ): LinkedProgressProbe? =
     if (canEarnLocallyAt(startedAt)) {
-        LinkedProgressProbe.start(this, settings, startedAt)
+        LinkedProgressProbe.start(onlyObservedDrop(watchableDrop(now = startedAt)?.id), settings, startedAt)
     } else {
         null
     }
@@ -3422,6 +3624,14 @@ internal fun Campaign.applyTwitchProgress(progress: CurrentDropProgress): Twitch
         },
     )
 }
+
+private data class WatchIdentity(
+    val user: String, val campaign: String, val drop: String?, val channel: Long, val broadcast: String?, val linked: Boolean,
+)
+private data class WatchSupervision(
+    val identity: WatchIdentity, val unlinked: UnlinkedProgressProbe?, val linked: LinkedProgressProbe?, val recoveries: Int,
+    val recheck: Boolean = false,
+)
 
 internal data class UnlinkedProgressProbe(
     val campaignId: String,
@@ -3864,7 +4074,7 @@ internal object CampaignPrioritySelector {
         return settings.selectedGamePriority.flatMap { gameName ->
             earnableCampaigns.filter { campaign ->
                 campaign.gameName.equals(gameName, ignoreCase = true)
-            }.sortedWith(campaignProgressComparator)
+            }.ranked(settings, now)
         }
     }
 
@@ -4021,7 +4231,7 @@ internal object CampaignPrioritySelector {
                     ?.let { candidates ->
                         decisions += CampaignCandidateDecision.Try(
                             mode = CampaignSelectionMode.Auto,
-                            candidates = candidates,
+                            candidates = if (settings.deadlineAware) candidates.ranked(settings, now) else candidates,
                             task = "Auto Mode selecting campaign",
                             detail = "No game priority is set.",
                         )
@@ -4061,7 +4271,7 @@ internal object CampaignPrioritySelector {
         settings.autoModePriorityOrder.forEach { priority ->
             decisions.addStage(
                 mode = priority.selectionMode(settings),
-                candidates = candidatesByPriority.getValue(priority),
+                candidates = candidatesByPriority.getValue(priority).ranked(settings, now),
                 task = priority.selectionTask(settings),
                 detail = "No higher-priority stream is currently available.",
             )
@@ -4105,7 +4315,7 @@ internal object CampaignPrioritySelector {
         if (candidates.isNotEmpty()) {
             this += CampaignCandidateDecision.Try(
                 mode = mode,
-                candidates = candidates.sortedWith(campaignProgressComparator),
+                candidates = candidates,
                 task = task,
                 detail = detail,
             )
@@ -4262,6 +4472,10 @@ private fun Duration.runtimeLabel(): String {
 }
 
 private sealed interface RuntimeCommand {
+    data class CancelLogin(val generation: Long) : RuntimeCommand
+    data class RetryRestore(val generation: Long) : RuntimeCommand
+    data class ProofRejected(val generation: Long) : RuntimeCommand
+    data class LoginFailed(val generation: Long, val task: String, val reason: String) : RuntimeCommand
     data class TwitchEventHint(val sessionGeneration: Long, val miningGeneration: Long) : RuntimeCommand
     data class BrowserRenewed(val generation: Long, val session: StoredTwitchSession,
         val completed: CompletableDeferred<Unit>) : RuntimeCommand
@@ -4302,6 +4516,10 @@ private sealed interface RuntimeCommand {
 
 private val RuntimeCommand.label: String
     get() = when (this) {
+        is RuntimeCommand.CancelLogin -> "cancel login"
+        is RuntimeCommand.RetryRestore -> "check saved session"
+        is RuntimeCommand.ProofRejected -> "renew rejected proof"
+        is RuntimeCommand.LoginFailed -> "restore saved login"
         is RuntimeCommand.BrowserRenewed -> "renew browser session"
         is RuntimeCommand.BrowserRenewalUpdate -> "update browser renewal status"
         RuntimeCommand.StartBrowserAuthentication -> "start browser login"
@@ -4322,6 +4540,7 @@ private val RuntimeCommand.label: String
 
 private val RuntimeCommand.coalescingKey: String?
     get() = when (this) {
+        is RuntimeCommand.CancelLogin, is RuntimeCommand.RetryRestore, is RuntimeCommand.ProofRejected, is RuntimeCommand.LoginFailed -> null
         is RuntimeCommand.BrowserRenewed -> null
         is RuntimeCommand.BrowserRenewalUpdate -> null
         RuntimeCommand.StartBrowserAuthentication -> "start-browser-login"
@@ -4332,8 +4551,7 @@ private val RuntimeCommand.coalescingKey: String?
         RuntimeCommand.StartTvAuthentication -> "start-tv-authentication"
         RuntimeCommand.StartAuthentication -> "start-authentication"
         RuntimeCommand.ReplaceAuthentication -> "replace-authentication"
-        is RuntimeCommand.StartMining -> "start-mining"
-        is RuntimeCommand.StopMining -> if (completed == null) "stop-mining" else null
+        is RuntimeCommand.StartMining, is RuntimeCommand.StopMining -> null
         RuntimeCommand.RefreshInventory -> "refresh-inventory"
         is RuntimeCommand.ResetSession -> if (completed == null) "reset-session" else null
         is RuntimeCommand.ExpireSession -> "expire-session:$expectedSessionGeneration"
@@ -4403,6 +4621,7 @@ private data class CampaignLoadResult(
     val campaigns: List<Campaign>,
     val settings: AppSettings,
     val failure: String? = null,
+    val retryAfter: Long? = null,
     val warning: String? = null,
 )
 
@@ -4546,6 +4765,15 @@ private val Campaign.progressPriorityRank: Int
         else -> 2
     }
 
+private fun List<Campaign>.ranked(settings: AppSettings, now: Instant): List<Campaign> {
+    if (!settings.deadlineAware) return sortedWith(campaignProgressComparator)
+    val timing = associate { it.id to it.timing(now) }
+    return sortedWith(compareBy<Campaign> { timing.getValue(it.id).rank }
+        .thenBy { timing.getValue(it.id).marginSeconds ?: Long.MAX_VALUE }
+        .thenBy { it.progressPriorityRank }
+        .thenBy { timing.getValue(it.id).minutes ?: Long.MAX_VALUE })
+}
+
 private val campaignProgressComparator =
     compareBy<Campaign> { campaign -> campaign.progressPriorityRank }
         .thenBy { campaign -> campaign.remainingMinutes }
@@ -4584,6 +4812,11 @@ private fun Campaign.updateDrop(
 private fun List<Campaign>.replaceCampaign(campaign: Campaign): List<Campaign> =
     map { existing -> if (existing.id == campaign.id) campaign else existing }
 
+private fun CampaignDrop.asStale() = copy(stale = true, claimId = null, claimEvidenceKnown = false,
+    progressKnown = false, canClaim = false, eligibleByFilter = false, blockedReason = "Waiting for fresh inventory")
+
+private fun Campaign.asStale() = copy(stale = true, accountStateUsable = false, drops = drops.map { it.asStale() })
+
 private fun mergePartialInventory(
     previous: List<Campaign>,
     partial: List<Campaign>,
@@ -4595,7 +4828,7 @@ private fun mergePartialInventory(
             campaign
         } else {
             val partialDropIds = campaign.drops.mapTo(mutableSetOf(), CampaignDrop::id)
-            val mergedDrops = campaign.drops + known.drops.filterNot { drop -> drop.id in partialDropIds }
+            val mergedDrops = campaign.drops + known.drops.filterNot { drop -> drop.id in partialDropIds }.take(500).map { it.asStale() }
             campaign.copy(
                 drops = mergedDrops.inEarningOrder(),
                 claimedDrops = mergedDrops.count(CampaignDrop::isClaimed),
@@ -4604,7 +4837,7 @@ private fun mergePartialInventory(
         }
     }.toMutableList()
     val loadedIds = partial.mapTo(mutableSetOf(), Campaign::id)
-    merged += previous.filterNot { it.id in loadedIds }
+    merged += previous.filterNot { it.id in loadedIds }.take(500).map { it.asStale() }
     return merged
 }
 
@@ -4615,7 +4848,8 @@ private fun List<Campaign>.progressSummary(): String {
     if (isEmpty()) {
         return "No campaign data"
     }
-    val active = count { it.active }
+    val instant = Instant.now()
+    val active = count { it.isActiveAt(instant) }
     val claimed = sumOf { it.claimedDrops }
     val total = sumOf { it.totalDrops }
     val percent = if (total > 0) ((claimed.toFloat() / total) * 100).toInt() else 0
@@ -4629,6 +4863,7 @@ private fun RuntimeClaimResult.failureTitle(): String =
         RuntimeClaimOutcome.InvalidToken -> "Drop claim needs login renewal"
         RuntimeClaimOutcome.NetworkFailure -> "Drop claim network failure"
         RuntimeClaimOutcome.UnexpectedResponse -> "Drop claim response unexpected"
+        RuntimeClaimOutcome.WaitingForLink -> "Waiting for game account link"
         RuntimeClaimOutcome.TerminalRejection -> "Drop claim eligibility rejected"
         RuntimeClaimOutcome.Suppressed -> "Drop claim retry delayed"
         RuntimeClaimOutcome.Failed -> "Drop claim failed"
@@ -4646,6 +4881,7 @@ private fun RuntimeClaimResult.statusTask(drop: CampaignDrop): String =
         RuntimeClaimOutcome.InvalidToken -> "Twitch session needs renewal"
         RuntimeClaimOutcome.NetworkFailure -> "Claim network failure for ${drop.name}"
         RuntimeClaimOutcome.UnexpectedResponse -> "Unexpected claim response for ${drop.name}"
+        RuntimeClaimOutcome.WaitingForLink -> "Waiting for game account link"
         RuntimeClaimOutcome.TerminalRejection -> "Twitch rejected eligibility for ${drop.name}"
         RuntimeClaimOutcome.Failed -> "Claim failed for ${drop.name}"
     }
@@ -4660,6 +4896,12 @@ private suspend inline fun <T> runCatchingCancellable(
     } catch (error: Throwable) {
         Result.failure(error)
     }
+
+// Unclassified transport errors may contain endpoints or local paths.
+private fun Throwable.safeFailure(fallback: String): String = when (this) {
+    is TwitchApiException, is DeviceAuthorizationException -> message ?: fallback
+    else -> fallback
+}
 
 private fun Throwable.throwIfInvalidToken() {
     if (this is TwitchApiException && type == TwitchApiErrorType.InvalidToken) {

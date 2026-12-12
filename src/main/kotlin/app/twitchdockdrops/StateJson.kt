@@ -15,6 +15,9 @@ import com.nathan.twitchdropsminer.android.data.twitch.CategorySearchRequest
 import com.nathan.twitchdropsminer.android.data.twitch.TwitchCategoryPage
 import com.nathan.twitchdropsminer.android.runtime.CampaignPrioritySelector
 import com.nathan.twitchdropsminer.android.data.model.withRewardEligibility
+import com.nathan.twitchdropsminer.android.data.model.expiredAt
+import com.nathan.twitchdropsminer.android.data.model.upcomingAt
+import com.nathan.twitchdropsminer.android.data.model.timing
 import java.time.Duration
 import java.time.Instant
 import kotlinx.serialization.json.Json
@@ -71,6 +74,9 @@ private fun AppSettings.toJson(): JsonObject = buildJsonObject {
     put("inventoryRefreshMinutes", inventoryRefreshMinutes)
     put("fallbackToOtherGames", fallbackToOtherGames)
     put("preferFollowedChannels", preferFollowedChannels)
+    put("deadlineAware", deadlineAware)
+    put("operationalAlerts", operationalAlerts)
+    put("upgradeRetainedBrowser", upgradeRetainedBrowser)
     put("debugLogging", debugLogging)
     put("allowedRewardTypes", allowedRewardTypes.sorted().toJsonArray { buildStringJson(it) })
     put("excludedRewardNames", excludedRewardNames.toJsonArray { buildStringJson(it) })
@@ -94,6 +100,22 @@ private fun RuntimeSnapshot.toJson(settings: AppSettings, now: Instant): JsonObj
     put("progressSummary", SafeText.diagnostic(progressSummary))
     putInstant("lastUpdate", lastUpdate)
     put("account", account.toJson())
+    put("loginAttempt", loginAttempt)
+    put("miningRequested", miningRequested)
+    put("claimRevision", claimRevision)
+    putNullable("claimIssue", claimIssue)
+    putJson("sessionHealth") {
+        put("renewalMode", health.renewalMode)
+        put("restartCapable", health.restartCapable)
+        putInstant("validatedAt", health.validatedAt)
+        putInstant("renewedAt", health.renewedAt)
+        putInstant("nextValidationAt", health.nextValidationAt)
+        putInstant("nextRenewalAt", health.nextRenewalAt)
+        putInstant("oauthExpiresAt", health.oauthExpiresAt)
+        putInstant("proofExpiresAt", health.proofExpiresAt)
+        putNullable("validationIssue", health.validationIssue)
+        put("renewing", health.renewing)
+    }
     val queue = CampaignPrioritySelector.orderedCandidates(settings, campaigns, now)
         .filter { it.id != activeCampaign?.id }.take(5)
     val nextDrops = queue.associate { it.id to it.watchableDrop(now = now)?.id }
@@ -133,7 +155,7 @@ private fun RuntimeSnapshot.toJson(settings: AppSettings, now: Instant): JsonObj
     put("miningActive", miningActive)
     put("channelSearchInProgress", channelSearchInProgress)
     putNullable("error", error?.let { SafeText.diagnostic(it) })
-    put("activeCampaignCount", activeCampaignCount)
+    put("activeCampaignCount", campaigns.count { it.isActiveAt(now) })
 }
 
 private fun LoginSession.toJson(): JsonObject = buildJsonObject {
@@ -178,9 +200,10 @@ private fun Campaign.toJson(settings: AppSettings, now: Instant, nextDropId: Str
     put("publicCatalog", publicCatalog)
     putNullable("discoverySource", tvSource?.wireName)
     put("accountStateUsable", accountStateUsable)
-    put("active", active)
-    put("upcoming", upcoming)
-    put("expired", expired)
+    put("active", isActiveAt(now))
+    put("upcoming", upcomingAt(now))
+    put("expired", expiredAt(now))
+    put("stale", stale)
     put("claimedDrops", claimedDrops)
     put("totalDrops", totalDrops)
     put("remainingMinutes", remainingMinutes)
@@ -188,9 +211,25 @@ private fun Campaign.toJson(settings: AppSettings, now: Instant, nextDropId: Str
     put("selected", settings.isCampaignSelected(this@toJson))
     put("excluded", settings.isCampaignExcluded(this@toJson))
     put("priorityIndex", settings.gamePriorityIndex(gameName) ?: -1)
-    put("earnable", canEarnLocally)
+    val filtered = withRewardEligibility(settings, now)
+    put("earnable", filtered.canEarnLocallyAt(now))
+    if (nextDropId != null) {
+        val timing = filtered.timing(now)
+        putJson("queueEstimate") {
+            put("minutes", timing.minutes)
+            put("marginSeconds", timing.marginSeconds)
+            putInstant("deadline", timing.deadline)
+            put("pendingPrerequisite", timing.pendingPrerequisite)
+            put("reason", settings.gamePriorityIndex(gameName)?.let { "Priority ${it + 1}" } ?: when {
+                !linked && linkStatusKnown -> "Unlinked trial"
+                claimedDrops > 0 -> "Previous claims"
+                drops.any { it.progressKnown && it.watchedMinutes > 0 } -> "In progress"
+                else -> "Auto Mode"
+            })
+        }
+    }
     putNullable("nextDropId", nextDropId)
-    put("drops", withRewardEligibility(settings, now).drops.toJsonArray { it.toJson(awaitsAccountLink(it)) })
+    put("drops", filtered.drops.toJsonArray { it.toJson(awaitsAccountLink(it)) })
 }
 
 private fun CampaignDrop.toJson(awaitingAccountLink: Boolean): JsonObject = buildJsonObject {
@@ -198,6 +237,7 @@ private fun CampaignDrop.toJson(awaitingAccountLink: Boolean): JsonObject = buil
     put("name", name)
     put("currentMinutes", currentMinutes)
     put("progressKnown", progressKnown)
+    put("stale", stale)
     put("requiredMinutes", requiredMinutes)
     put("remainingMinutes", remainingMinutes)
     put("progress", progressFraction.toDouble())

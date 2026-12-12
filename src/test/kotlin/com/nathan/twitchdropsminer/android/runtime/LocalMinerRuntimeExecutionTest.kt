@@ -138,7 +138,7 @@ class LocalMinerRuntimeExecutionTest {
         assertEquals(2, resets.get())
     }
 
-    @Test fun `TV identity survives preparation expiry denial and issued token validation failure`() = runBlocking {
+    @Test fun `TV replacement restores prior account on preparation expiry denial and validation failure`() = runBlocking {
         for (mode in listOf("prepare", "expired", "denied", "issued", "wrong client")) {
             val store = sessionStore().also { it.saveTwitchSession(storedSession()) }
             val polls = AtomicInteger()
@@ -160,8 +160,15 @@ class LocalMinerRuntimeExecutionTest {
             val runtime = runtime(store, api, tvAuthenticationApi = api)
             try {
                 runtime.startTvAuthentication()
-                val failed = withTimeout(3000) { runtime.snapshot.first { it.error != null } }
-                assertEquals("android_tv", failed.account.method)
+                val failure = withTimeout(3000) { runtime.snapshot.first { it.error != null } }
+                val failed = if (mode != "prepare") failure else {
+                    // A network outage is retried. Cancel while that specific attempt is still pending.
+                    assertEquals("android_tv", failure.account.method)
+                    assertTrue(runtime.cancelLogin(requireNotNull(failure.loginAttempt)))
+                    withTimeout(3000) { runtime.snapshot.first { it.account.isAuthenticated && it.loginAttempt == null } }
+                }
+                assertEquals("device", failed.account.method, mode)
+                assertTrue(failed.account.isAuthenticated)
                 assertEquals(storedSession(), store.twitchSession())
                 if (mode == "issued") { delay(100); assertEquals(1, polls.get()); assertNull(failed.account.oauthCode) }
                 if (mode == "wrong client") assertTrue(failed.error!!.contains("different client"))
@@ -315,7 +322,7 @@ class LocalMinerRuntimeExecutionTest {
                 assertTrue(runtime.snapshot.value.error!!.contains("new code"))
                 assertFalse(runtime.snapshot.value.error!!.contains("private-"))
                 assertFalse(runtime.snapshot.value.error!!.contains("Retrying"))
-                assertEquals("android_tv", runtime.snapshot.value.account.method)
+                assertEquals("device", runtime.snapshot.value.account.method)
             } finally { runtime.stopMiningAndJoin(shutdown = true) }
         }
     }
@@ -388,7 +395,8 @@ class LocalMinerRuntimeExecutionTest {
             runtime.startTvAuthentication()
             withTimeout(3000) { runtime.snapshot.first { it.currentTask == "Twitch login failed" } }
             assertEquals(old, store.twitchSession())
-            assertFalse(runtime.snapshot.value.account.isAuthenticated)
+            assertTrue(runtime.snapshot.value.account.isAuthenticated)
+            assertEquals(old?.userId, runtime.snapshot.value.account.userId)
         } finally { runtime.stopMiningAndJoin(shutdown = true) }
     }
 
@@ -598,13 +606,17 @@ class LocalMinerRuntimeExecutionTest {
             val api = object : TwitchApi by AuthenticationTwitchApi() {
                 override suspend fun refreshTvSession(session: StoredTwitchSession) = session.copy(
                     accessToken = "new-access", refreshToken = "new-refresh", tokenExpiresAt = Instant.now().plusSeconds(3600))
+                override suspend fun fetchCampaignInventory(session: StoredTwitchSession) = CampaignInventory(emptyList())
                 override suspend fun validateDropsAccess(session: StoredTwitchSession) = transport.validateDropsAccess(session)
             }
             val runtime = runtime(store, api)
             try {
                 runtime.bootstrap()
-                withTimeout(4000) { runtime.snapshot.first { it.error?.contains("Twitch inventory") == true } }
-                assertTrue(runtime.snapshot.value.account.statusText.contains("TV renewal validation pending"))
+                val pending = withTimeout(4000) { runtime.snapshot.first {
+                    it.account.statusText.contains("TV renewal validation pending")
+                } }
+                assertTrue(pending.error.orEmpty().contains("Twitch inventory"))
+                assertEquals("new-refresh", store.readRecord()?.candidate?.refreshToken)
                 assertEquals(old, store.twitchSession())
                 assertEquals(2, server.requestCount)
                 server.takeRequest()
@@ -737,7 +749,7 @@ class LocalMinerRuntimeExecutionTest {
             withTimeout(3000) { runtime.snapshot.first { it.error?.contains("renewal is temporarily") == true } }
             assertEquals(retainedContext().browserLease,store.twitchSession()?.browserContext?.browserLease)
             runtime.startManagedBrowserAuthentication()
-            assertEquals(listOf(retainedContext().browserLease),revoked)
+            assertTrue(revoked.isEmpty(), "Pending replacement must preserve the retained browser")
             assertEquals("old-proof",store.twitchSession()?.browserContext?.headers?.get("client-integrity"))
         } finally { runtime.stopMiningAndJoin(shutdown=true) }
     }
