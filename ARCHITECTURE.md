@@ -309,6 +309,14 @@ check**; stream polling is independent. Neither a segment response nor a telemet
 completes prerequisites or unlocks a claim. Only Twitch CurrentDrop/Inventory evidence can do that.
 Intervening successful playlist polls preserve a progress error until a fresh progress observation.
 
+Each mining run keeps one watch across inventory passes. Campaign ranking runs first. Only a live,
+Drops-enabled channel returned by the new search with the same ID and login can continue. A manual
+choice takes precedence within that campaign. Automatic choices resist viewer-count changes within
+the same participant and follow rank. A new broadcast starts a new watch. For the same broadcast,
+refresh keeps the playlist and live-status deadlines. A refresh queued during discovery waits for
+one already-due playlist poll, then wakes the loop. This prevents repeated hints from delaying
+every poll. A live recheck rejects a mismatched channel ID or login before updating the broadcast.
+
 Automatic selection exhausts linked work before unlinked work by default: linked claimed-progress,
 linked viewing-progress, linked fresh, unlinked claimed-progress, unlinked viewing-progress, then
 unlinked fresh. Fallback to other games is enabled for new and reset settings; an explicitly saved off
@@ -318,6 +326,12 @@ Completed or claimable drops remain claim candidates after their watch window.
 Within the prioritized-game group, promotion checks only games earlier than the current game in the
 saved order; fallback work still checks every higher fallback group. Promotion results are revalidated
 against the latest settings before they commit.
+
+Selection evaluates reward eligibility and groups the candidates once per search. The miner tries
+those groups in order using the same ranking as **Up next**. A successful, explicitly empty game
+directory page can serve another campaign for the same account, category and page size within that
+search. The next search starts fresh. Failed or partial responses cannot exclude later candidates.
+Participant lists and verification of a followed stream's available campaigns stay separate.
 
 `settings.preferFollowedChannels` is an optional boolean on `PUT /api/settings`, persisted with a
 default of false. When enabled, each channel search reads up to 100 live follows for the current
@@ -356,6 +370,12 @@ progress for a different known campaign, the runtime follows that authoritative 
 permit it. If Twitch reports a drop absent from the current inventory, the same mining loop retains the
 watch and refreshes inventory immediately. Persistent unknown reports are limited to one automatic
 refresh every five minutes, avoiding both the normal 15-minute minimum wait and a rapid refresh loop.
+The reported ID must itself be watchable. Reports for old, filtered or locked drops enter the
+same bounded reconciliation path and cannot confirm a different reward. A different campaign must
+also allow the stream. Selection checks that campaign before applying the reported minutes, so a
+final sample can complete the last reward without disqualifying its channel. A filter change or a
+completed drop awaiting account linking may leave a new drop active on the same stream. The new
+drop needs its own observation before the runtime reports confirmed progress or checks for a stall.
 
 The runtime keeps consecutive rejected watches and transient backoff with the current account,
 campaign, drop, channel, broadcast and linkage. Inventory reloads and event hints preserve that
@@ -578,9 +598,10 @@ JSON `retry_after` from [Discord’s rate-limit response](https://docs.discord.c
 artwork for notifications. Optional `operationalAlerts` samples runtime state every 15 seconds.
 Manual login required, 30 minutes without a usable requested watch and their recoveries produce
 fixed messages. A watch recovers only while authenticated and active, with usable proof and a
-`confirmed` observation on the current channel. Switching channels or broadcasts invalidates old
-confirmation. Another channel, absent, malformed, reconciling or unchecked progress leaves the
-incident open. A known ownership mismatch pauses incident notifications and clears the idle timer.
+`confirmed` observation for the active drop on the current broadcast. Switching channels, broadcasts,
+campaigns or drops invalidates the old confirmation. Absent, malformed, reconciling, unchecked or
+other-channel progress leaves the incident open. A known ownership mismatch pauses incident
+notifications and clears the idle timer.
 Incident state and one-hour per-event cooldowns are local to the running process.
 
 The dashboard uses same-origin JSON POSTs under `/api/notifications/discord/`. `save` accepts a
@@ -699,7 +720,10 @@ Reward filters, prerequisite claims, campaign/drop windows, ACL checks, channel 
 confirmed-progress supervision still apply. TV claims require Twitch inventory evidence and a
 Twitch-issued claim identifier; CurrentDrop completion without that evidence triggers an inventory
 refresh, with minute polling while claim evidence is pending. Pending claim history reconciles only
-from Twitch evidence. The TV rewards panel reads only public listing metadata and links to Twitch.
+from Twitch evidence. An already pending reward does not interrupt progress on its independent
+siblings. Only a new completion missing evidence prompts immediate reconciliation. Each claim
+candidate passes the same preparation checks before selection and before submission. The TV
+rewards panel reads only public listing metadata and links to Twitch.
 Promotion feed failures affect the panel's availability independently of timed campaign completeness.
 
 Catalog failure/partial results retain bounded, unexpired metadata and fresh account inventory.

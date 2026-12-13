@@ -200,6 +200,9 @@ class SelectionRecoveryTest : RuntimeFixture() {
                     assertEquals(listOf("first", "first", "second"), polls.toList())
                     changed.complete(Unit)
                     miner.snapshot.first { it.progressStatus == "no_active_drop" }
+                    // A successful poll keeps its deadline through Refresh. Advance to that
+                    // deadline to exercise the next failure and verify the backoff reset.
+                    clock.updateAndGet { it.plusSeconds(10) }
                     assertTrue(miner.refreshInventory())
                     waitForFailure(15)
                     assertEquals(listOf("first", "first", "second", "second", "second"), polls.toList())

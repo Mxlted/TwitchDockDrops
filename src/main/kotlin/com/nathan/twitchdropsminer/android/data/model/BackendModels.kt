@@ -238,16 +238,18 @@ data class Campaign(
         now: Instant = Instant.now(),
     ): CampaignDrop? {
         if (stale || !accountStateUsable || !isActiveAt(now)) return null
-        val orderedDrops = drops.inEarningOrder()
-        val farmableDrops = orderedDrops.filter { drop ->
+        fun farmable(drop: CampaignDrop) =
             !drop.stale && drop.eligibleByFilter && !drop.isClaimed && !awaitsAccountLink(drop) &&
                 drop.requiredMinutes > 0 &&
                 drop.remainingMinutes > 0 &&
                 !drop.hasCompletedProgress &&
                 drop.isWatchableAt(now) &&
                 isDropUnlocked(drop)
+        // Most calls recheck an existing watch. Validate it before ordering the entire graph.
+        if (preferredDropId != null) {
+            drops.firstOrNull { it.id == preferredDropId && farmable(it) }?.let { return it }
         }
-        return farmableDrops.nextWatch(preferredDropId)
+        return drops.inEarningOrder().filter(::farmable).nextWatch()
     }
 
     fun activeDrop(

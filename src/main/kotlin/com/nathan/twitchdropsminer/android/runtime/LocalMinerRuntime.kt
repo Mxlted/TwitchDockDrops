@@ -1788,8 +1788,11 @@ class LocalMinerRuntime(
         var supervision: WatchSupervision? = null
         // A refresh can end the inner loop before cadence or progress checks run.
         var heartbeat: HeartbeatFailures? = null
+        var previousWatch: PreviousWatch? = null
         while (currentCoroutineContext().isActive) {
             ensureCurrentMiningRun(expectedSessionGeneration, runGeneration)
+            val previous = previousWatch
+            previousWatch = null
             awaitUsableNetwork()
             if (!now().isBefore(lastValidatedAt.plus(TokenRevalidationInterval))) {
                 lastValidatedAt = validateMiningSession(session, expectedSessionGeneration, runGeneration)
@@ -1829,10 +1832,12 @@ class LocalMinerRuntime(
             campaignSnapshot = claimCompletedDrops(settings, session, campaignSnapshot)
             ensureCurrentMiningRun(expectedSessionGeneration, runGeneration)
             val inventoryLoadedAt = now()
-            val inventoryRefreshAt = inventoryLoadedAt.plus(
-                if (dropClaimHandler.paused || campaignSnapshot.any { it.awaitingTvClaimEvidence() }) Duration.ofMinutes(1)
-                else Duration.ofMinutes(settings.inventoryRefreshMinutes.toLong()),
+            val awaitingClaim = campaignSnapshot.any { it.awaitingTvClaimEvidence() }
+            fun inventoryDeadline(preferences: AppSettings) = inventoryLoadedAt.plus(
+                if (dropClaimHandler.paused || awaitingClaim) Duration.ofMinutes(1)
+                else Duration.ofMinutes(preferences.inventoryRefreshMinutes.toLong()),
             )
+            val inventoryRefreshAt = inventoryDeadline(settings)
             val selectedWork = try {
                 selectCampaignWork(
                     settings = settings,
@@ -1859,7 +1864,6 @@ class LocalMinerRuntime(
             }
             channelDiscoveryFailures = 0
             if (selectedWork is CampaignWorkSelection.Idle) {
-                val awaitingClaim = campaignSnapshot.any { it.awaitingTvClaimEvidence() }
                 updateSnapshot(RuntimePhase.Idle, if (awaitingClaim) "Waiting for Twitch claim eligibility" else selectedWork.task) {
                     it.copy(
                         campaigns = markSelected(campaignSnapshot, settings),
@@ -1894,10 +1898,14 @@ class LocalMinerRuntime(
 
             val work = (selectedWork as CampaignWorkSelection.Selected).work
             var currentCampaign: Campaign = work.campaign
-            var currentChannel = work.channel.copy(watching = true)
+            // Campaign priority and fresh channel admission always precede continuity.
+            val retained = previous?.eligibleChannel(work)
+            var currentChannel = (retained ?: work.channel).copy(watching = true)
+            var manuallySelected = retained != null && previous.manuallySelected
+            val continuing = previous?.takeIf { retained != null && it.identity.broadcast == retained.broadcastId }
             var channels = work.channels
             var currentMode = work.mode
-            var currentDropId = currentCampaign.watchableDrop(now = now())?.id
+            var currentDropId = currentCampaign.watchableDrop(continuing?.identity?.drop, now())?.id
             var refreshAt = RuntimeTemporalSchedule.earliest(
                 inventoryRefreshAt,
                 dropClaimHandler.nextRetryAt(),
@@ -1908,7 +1916,7 @@ class LocalMinerRuntime(
             if (prior == null) supervision = null
             var unlinkedProgressProbe = prior?.unlinked ?: currentCampaign.startUnlinkedProgressProbe(settings, now())
             var linkedProgressProbe = prior?.linked ?: currentCampaign.startLinkedProgressProbe(settings, now())
-            if (unlinkedProgressProbe != null) {
+            if (unlinkedProgressProbe != null && prior == null) {
                 appendActivity(
                     RuntimePhase.Watching,
                     "Watching unlinked game",
@@ -1922,11 +1930,12 @@ class LocalMinerRuntime(
             }
             var watchConfigurationRenewals = prior?.recoveries ?: 0
             var supervised = identity()
-            var nextWatchAt = now()
+            var nextWatchAt = continuing?.nextPollAt ?: now()
             var nextHigherPriorityCheckAt = RuntimeTemporalSchedule.nextPromotionDeadline(
                 campaignSnapshot, now(), higherPriorityCheckInterval,
             )
-            var nextChannelStatusCheckAt = now().plus(channelStatusCheckInterval)
+            var nextChannelStatusCheckAt = continuing?.nextStatusAt ?: now().plus(channelStatusCheckInterval)
+            var firstPass = true
             var higherPriorityCheck: Deferred<Result<SelectedCampaignWork?>>? = null
             while (
                 currentCoroutineContext().isActive &&
@@ -1955,6 +1964,7 @@ class LocalMinerRuntime(
                         val previousChannel = currentChannel
                         currentCampaign = promotion.campaign
                         currentChannel = promotion.channel.copy(watching = true)
+                        manuallySelected = false
                         channels = promotion.channels
                         currentMode = promotion.mode
                         currentDropId = currentCampaign.watchableDrop(now = now())?.id
@@ -1997,11 +2007,13 @@ class LocalMinerRuntime(
                     }
                 }
                 val pendingInventoryRefreshRequestId = inventoryRefreshRequests.value
-                if (pendingInventoryRefreshRequestId != handledInventoryRefreshRequestId) {
+                // A hint during every slow search must not starve a due playlist poll.
+                // The pending request wakes the next iteration immediately afterwards.
+                val enteringWatch = firstPass
+                firstPass = false
+                if (pendingInventoryRefreshRequestId != handledInventoryRefreshRequestId &&
+                    !(enteringWatch && twitchApiClient.watchPollIntervalSeconds != null && !now().isBefore(nextWatchAt))) {
                     handledInventoryRefreshRequestId = pendingInventoryRefreshRequestId
-                    updateSnapshot(RuntimePhase.LoadingInventory, "Refreshing inventory now") {
-                        it.copy(error = null)
-                    }
                     break
                 }
                 val resumedAfterNetworkLoss = awaitUsableNetwork()
@@ -2035,7 +2047,7 @@ class LocalMinerRuntime(
                                 channels = channels.markWatching(currentChannel.id),
                                 currentChannel = currentChannel.copy(watching = true),
                                 activeCampaign = currentCampaign,
-                                activeDrop = currentCampaign.activeDrop(currentDropId),
+                                activeDrop = currentCampaign.activeDrop(currentDropId, now()),
                                 channelSearchInProgress = false,
                                 error = null,
                             )
@@ -2052,6 +2064,7 @@ class LocalMinerRuntime(
                         } else {
                             val previousChannel = currentChannel
                             currentChannel = selected.copy(watching = true)
+                            manuallySelected = true
                             unconfirmedSessionProbe.reset()
                             unlinkedProgressProbe = currentCampaign.startUnlinkedProgressProbe(settings, now())
                             linkedProgressProbe = currentCampaign.startLinkedProgressProbe(settings, now())
@@ -2085,9 +2098,7 @@ class LocalMinerRuntime(
                     val settingsChangedAt = now()
                     if (latestSettings.inventoryRefreshMinutes != settings.inventoryRefreshMinutes) {
                         refreshAt = RuntimeTemporalSchedule.earliest(
-                            inventoryLoadedAt.plus(
-                                Duration.ofMinutes(latestSettings.inventoryRefreshMinutes.toLong()),
-                            ),
+                            inventoryDeadline(latestSettings),
                             dropClaimHandler.nextRetryAt(),
                         )
                     }
@@ -2095,17 +2106,19 @@ class LocalMinerRuntime(
                         latestSettings.watchIntervalSeconds != settings.watchIntervalSeconds &&
                         settingsChangedAt.isBefore(nextWatchAt)
                     ) {
-                        nextWatchAt = settingsChangedAt.plusSeconds(
-                            twitchApiClient.watchPollIntervalSeconds ?: latestSettings.watchIntervalSeconds.toLong(),
-                        )
+                        if (twitchApiClient.watchPollIntervalSeconds == null) {
+                            nextWatchAt = settingsChangedAt.plusSeconds(latestSettings.watchIntervalSeconds.toLong())
+                        }
                         unlinkedProgressProbe = currentCampaign.startUnlinkedProgressProbe(latestSettings, now())
                         linkedProgressProbe = currentCampaign.startLinkedProgressProbe(latestSettings, now())
                     }
                     nextHigherPriorityCheckAt = settingsChangedAt
                 }
                 settings = latestSettings
-                currentCampaign = currentCampaign.withRewardEligibility(latestSettings, now())
-                if (ActiveWatchGuard.shouldStopForExcludedCampaign(latestSettings, currentCampaign, now())) {
+                val schedulingNow = now()
+                currentCampaign = currentCampaign.withRewardEligibility(settings, schedulingNow)
+                val activeDrop = currentCampaign.watchableDrop(currentDropId, schedulingNow)
+                if (activeDrop == null || settings.isCampaignExcluded(currentCampaign)) {
                     updateSnapshot(RuntimePhase.Idle, "Current rewards unavailable; reselecting") {
                         it.copy(
                             campaigns = markSelected(campaignSnapshot, settings),
@@ -2124,7 +2137,8 @@ class LocalMinerRuntime(
                     )
                     break
                 }
-                val configuredMode = CampaignPrioritySelector.modeForCampaign(settings, currentCampaign)
+                currentDropId = activeDrop.id
+                val configuredMode = CampaignPrioritySelector.modeForWatchableCampaign(settings, currentCampaign, schedulingNow)
                 if (configuredMode == null) {
                     updateSnapshot(RuntimePhase.Idle, "Settings changed; reselecting campaign") {
                         it.copy(
@@ -2146,7 +2160,6 @@ class LocalMinerRuntime(
                 }
                 currentMode = configuredMode
 
-                val schedulingNow = now()
                 if (higherPriorityCheck == null && !schedulingNow.isBefore(nextHigherPriorityCheckAt)) {
                     pruneExpiredChannelSkips(schedulingNow)
                     val higherPriorityDecisions = CampaignPrioritySelector.higherPriorityDecisions(
@@ -2194,25 +2207,31 @@ class LocalMinerRuntime(
                     if (statusApplication.reselect) {
                         break
                     }
+                    // Status lookup can span a drop boundary or a control change.
+                    val checkedAt = now()
+                    if (!checkedAt.isBefore(refreshAt) || !currentCampaign.isActiveAt(checkedAt) ||
+                        activeDrop.endsAt?.let { !checkedAt.isBefore(it) } == true ||
+                        settingsRepository.settings.value != settings || channelControlRequests.value.id != handledChannelControlRequestId) continue
                 }
-                val activeDrop = currentCampaign.watchableDrop(currentDropId, schedulingNow)
-                if (activeDrop == null) {
-                    val idleStatus = CampaignTemporalPolicy.idleStatus(currentCampaign, schedulingNow)
-                    updateSnapshot(RuntimePhase.Idle, idleStatus.task) {
+                val pollDue = !now().isBefore(nextWatchAt)
+                val watchingTask = currentCampaign.watchingTask(currentChannel, unlinkedProgressProbe)
+                val snapshot = _snapshot.value
+                if ((enteringWatch || pollDue || snapshot.activeDrop?.id != activeDrop.id) &&
+                    !snapshot.matchesActiveWatch(currentCampaign, currentChannel, activeDrop, watchingTask)) {
+                    val confirmed = enteringWatch && continuing?.confirmed == true && continuing.identity == identity()
+                    updateSnapshot(RuntimePhase.Watching, watchingTask, confirmedDropId = activeDrop.id.takeIf { confirmed }) {
                         it.copy(
                             campaigns = markSelected(campaignSnapshot, settings),
-                            channels = channels.map { channel -> channel.copy(watching = false) },
-                            currentChannel = null,
+                            channels = channels.markWatching(currentChannel.id),
+                            currentChannel = currentChannel,
                             activeCampaign = currentCampaign,
-                            activeDrop = null,
+                            activeDrop = activeDrop,
                             progressSummary = listOf(currentCampaign).progressSummary(),
                             error = null,
                         )
                     }
-                    appendActivity(RuntimePhase.Idle, idleStatus.activityTitle, idleStatus.detail)
-                    break
                 }
-                if (schedulingNow.isBefore(nextWatchAt)) {
+                if (!pollDue) {
                     awaitActiveWakeup(
                         currentSettings = settings,
                         handledChannelControlRequestId = handledChannelControlRequestId,
@@ -2229,21 +2248,6 @@ class LocalMinerRuntime(
                     )
                     continue
                 }
-                val watchingTask = currentCampaign.watchingTask(currentChannel, unlinkedProgressProbe)
-                if (!_snapshot.value.matchesActiveWatch(currentCampaign, currentChannel, activeDrop, watchingTask)) {
-                    updateSnapshot(RuntimePhase.Watching, watchingTask) {
-                        it.copy(
-                            campaigns = markSelected(campaignSnapshot, settings),
-                            channels = channels.markWatching(currentChannel.id),
-                            currentChannel = currentChannel,
-                            activeCampaign = currentCampaign,
-                            activeDrop = activeDrop,
-                            progressSummary = listOf(currentCampaign).progressSummary(),
-                            error = null,
-                        )
-                    }
-                }
-
                 nextWatchAt = now().plusSeconds(twitchApiClient.watchPollIntervalSeconds ?: settings.watchIntervalSeconds.toLong())
                 val watch = identity().copy(drop = activeDrop.id)
                 val failures = heartbeat?.takeIf { it.identity == watch } ?: HeartbeatFailures(watch)
@@ -2300,7 +2304,7 @@ class LocalMinerRuntime(
                     campaign = currentCampaign,
                     campaigns = campaignSnapshot,
                     channel = currentChannel,
-                )
+                ) ?: continue
                 val progressCheckedAt = now()
                 val probeIdentity = currentChannel.id to currentChannel.broadcastId
                 if (probeChannel != probeIdentity) {
@@ -2327,14 +2331,17 @@ class LocalMinerRuntime(
                 } else if (progressRefresh.observation.isConfirmed) {
                     nextUnknownDropRefreshAt = null
                 }
-                campaignSnapshot = progressRefresh.campaigns
                 if (progressRefresh.campaign.id != currentCampaign.id) {
+                    // Evaluate the opportunity before applying the sample. The last minute
+                    // can complete the only remaining reward and remove it from selection.
                     val reportedMode = CampaignPrioritySelector.modeForCampaign(
                         settings,
-                        progressRefresh.campaign,
+                        campaignSnapshot.first { it.id == progressRefresh.campaign.id },
+                        progressCheckedAt,
                     )
                     if (
                         reportedMode == null ||
+                        !progressRefresh.campaign.includesStream(currentChannel) ||
                         settings.isCampaignExcluded(progressRefresh.campaign)
                     ) {
                         ensureCurrentOperation()
@@ -2362,11 +2369,12 @@ class LocalMinerRuntime(
                     )
                 } else {
                     currentCampaign = progressRefresh.campaign
-                    currentDropId = progressRefresh.reportedDropId ?: currentDropId
+                    if (progressRefresh.observation.isConfirmed) currentDropId = progressRefresh.reportedDropId
                 }
-                val refreshedActiveDrop = currentCampaign.activeDrop(currentDropId)
+                campaignSnapshot = progressRefresh.campaigns
+                val refreshedActiveDrop = currentCampaign.activeDrop(currentDropId, progressCheckedAt)
                 currentDropId = refreshedActiveDrop?.id
-                currentMode = CampaignPrioritySelector.modeForCampaign(settings, currentCampaign) ?: currentMode
+                currentMode = CampaignPrioritySelector.modeForCampaign(settings, currentCampaign, progressCheckedAt) ?: currentMode
                 val reporting = publishProgressObservation(
                     progressRefresh, currentCampaign, currentChannel, channels, campaignSnapshot, settings,
                     refreshedActiveDrop, currentCampaign.watchingTask(currentChannel, unlinkedProgressProbe),
@@ -2381,7 +2389,7 @@ class LocalMinerRuntime(
                     watchConfigurationRenewals = 0
                 }
                 val before = WatchSupervision(supervised, unlinkedProgressProbe, linkedProgressProbe, watchConfigurationRenewals)
-                val checked = if (progressRefresh.observation.isConfirmed)
+                val checked = if (currentDropId != null && progressRefresh.confirmedDropId == currentDropId)
                     superviseProgress(before, currentCampaign, currentChannel, channels, settings) ?: break
                 else before
                 supervision = checked
@@ -2389,7 +2397,8 @@ class LocalMinerRuntime(
                 linkedProgressProbe = checked.linked
                 watchConfigurationRenewals = checked.recoveries
                 val watchAgainImmediately = checked.recheck
-                if (currentCampaign.awaitingTvClaimEvidence()) {
+                if (progressRefresh.observation.isConfirmed &&
+                    currentCampaign.awaitingTvClaimEvidence(progressRefresh.reportedDropId)) {
                     // CurrentDrop can finish a reward before Inventory exposes its claim instance.
                     // Refresh through the normal guarded loader; do not synthesize a TV claim ID.
                     updateSnapshot(RuntimePhase.LoadingInventory, "Waiting for Twitch claim eligibility") {
@@ -2407,15 +2416,14 @@ class LocalMinerRuntime(
                         )
                     }
                     val claimApplication = claimDrop(session, currentCampaign, claimable)
-                    currentCampaign = claimApplication.campaign
+                    currentCampaign = claimApplication.campaign.withRewardEligibility(settings, now())
                     campaignSnapshot = campaignSnapshot.replaceCampaign(currentCampaign)
-                    currentMode = CampaignPrioritySelector.modeForCampaign(settings, currentCampaign) ?: currentMode
+                    currentMode = CampaignPrioritySelector.modeForCampaign(settings, currentCampaign, now()) ?: currentMode
                     val claimedSuccessfully = currentCampaign.drops
                         .firstOrNull { drop -> drop.id == claimable.id }
                         ?.isClaimed == true
                     if (claimedSuccessfully) {
-                        currentDropId = null
-                        val nextActiveDrop = currentCampaign.activeDrop()
+                        val nextActiveDrop = currentCampaign.watchableDrop(now = now())
                         currentDropId = nextActiveDrop?.id
                         if (nextActiveDrop == null) {
                             val idleStatus = CampaignTemporalPolicy.idleStatus(currentCampaign, now())
@@ -2488,6 +2496,13 @@ class LocalMinerRuntime(
             }
             higherPriorityCheck?.cancelAndJoin()
             if (supervised != identity() || currentChannel.id in failedChannelSkips) supervision = null
+            if (_snapshot.value.currentChannel?.id == currentChannel.id && currentChannel.id !in failedChannelSkips) {
+                previousWatch = PreviousWatch(
+                    identity(), currentChannel.login, manuallySelected,
+                    nextWatchAt.takeIf { twitchApiClient.watchPollIntervalSeconds != null && (heartbeat?.transient ?: 0) == 0 },
+                    nextChannelStatusCheckAt, _snapshot.value.progressStatus == "confirmed",
+                )
+            }
         }
     }
 
@@ -2585,6 +2600,8 @@ class LocalMinerRuntime(
     }
 
     private suspend fun selectEligibleManualChannel(session: StoredTwitchSession, channels: List<Channel>, channelId: Long): Channel? {
+        pruneExpiredChannelSkips(now())
+        if (channelId in failedChannelSkips) return null
         val channel = ChannelPickerSelection.findCompatibleChannel(channels, channelId) ?: return null
         val allowed = twitchApiClient.checkChannelEligibility(session, channel.id)
         ensureCurrentOperation()
@@ -2635,7 +2652,8 @@ class LocalMinerRuntime(
         if (!twitchApiClient.isChannelAllowed(session.userId, currentChannel.id)) {
             return excludeRestrictedCurrentChannel(session, currentChannel, channels)
         }
-        if (!refreshedChannel.online || !refreshedChannel.dropsEnabled) {
+        val sameChannel = refreshedChannel.id == currentChannel.id && refreshedChannel.login.equals(currentChannel.login, ignoreCase = true)
+        if (!refreshedChannel.online || !refreshedChannel.dropsEnabled || !sameChannel || refreshedChannel.broadcastId.isNullOrBlank()) {
             failedChannelSkips[currentChannel.id] = checkedAt
             updateSnapshot(RuntimePhase.Idle, "Selecting another channel") {
                 it.copy(
@@ -2646,7 +2664,10 @@ class LocalMinerRuntime(
                     error = null,
                 )
             }
-            if (!refreshedChannel.online) {
+            if (!sameChannel || (refreshedChannel.online && refreshedChannel.broadcastId.isNullOrBlank())) {
+                appendActivity(RuntimePhase.Idle, "Channel identity changed",
+                    "The current stream could not be verified. Selecting another channel.")
+            } else if (!refreshedChannel.online) {
                 appendActivity(
                     RuntimePhase.Idle,
                     "Channel went offline",
@@ -2706,6 +2727,7 @@ class LocalMinerRuntime(
         updateSnapshot(RuntimePhase.FindingChannel, "Checking compatible live channels") {
             it.copy(error = null)
         }
+        pruneExpiredChannelSkips(now())
         val discovered = try {
             loadChannels(session, campaign, liveFollows(session))
         } catch (error: ChannelDiscoveryUnavailableException) {
@@ -2739,20 +2761,14 @@ class LocalMinerRuntime(
     ): List<Campaign> {
         var updatedCampaigns = campaigns
         for (campaign in campaigns) {
-            if (campaign.startsAt?.let { now().isBefore(it) } == true) {
+            if (campaign.startsAt?.let { now().isBefore(it) } == true ||
+                campaign.drops.none { !it.isClaimed && (it.canClaim || it.hasCompletedProgress) }) {
                 continue
             }
-            var currentCampaign = (updatedCampaigns.firstOrNull { it.id == campaign.id } ?: campaign).withRewardEligibility(settings, now())
-            for (orderedDrop in currentCampaign.drops.inEarningOrder()) {
-                val drop = currentCampaign.drops.firstOrNull { candidate ->
-                    candidate.id == orderedDrop.id
-                } ?: continue
-                if (currentCampaign.claimableDropsInEarningOrder().none { candidate -> candidate.id == drop.id }) {
-                    continue
-                }
-                if (dropClaimHandler.suppressionFor(session, currentCampaign, drop) != null) {
-                    continue
-                }
+            var currentCampaign = campaign.withRewardEligibility(settings, now())
+            // Order once, then check each reward against the results of earlier claims.
+            for (drop in currentCampaign.drops.inEarningOrder()) {
+                if (!canAttemptClaim(session, currentCampaign, drop)) continue
                 updateSnapshot(RuntimePhase.Claiming, "Claiming ${drop.name}") {
                     it.copy(
                         campaigns = markSelected(updatedCampaigns, settings),
@@ -2782,15 +2798,20 @@ class LocalMinerRuntime(
         } else if (excludedCampaignIds.isEmpty()) {
             lastLoggedExcludedCampaignIds = emptySet()
         }
-        val decision = CampaignPrioritySelector.initialDecision(settings, campaignSnapshot, now())
-        return selectFromCandidateDecision(
-            settings = settings,
-            session = session,
-            campaignSnapshot = campaignSnapshot,
-            selectionCampaigns = campaignSnapshot,
-            decision = decision,
-            followedChannels = if (decision is CampaignCandidateDecision.Try) liveFollows(session) else emptyList(),
-        )
+        val selectedAt = now()
+        val decisions = CampaignPrioritySelector.orderedDecisions(settings, campaignSnapshot, selectedAt)
+        if (decisions.isEmpty()) {
+            return CampaignWorkSelection.Idle(CampaignPrioritySelector.noWorkDecision(settings, campaignSnapshot, selectedAt))
+        }
+        val follows = liveFollows(session)
+        pruneExpiredChannelSkips(now())
+        val search = ParticipantSearch(failedChannelSkips.keys.toSet())
+        for (decision in decisions) {
+            announceCandidateDecision(settings, campaignSnapshot, decision)
+            val work = selectCampaignWithChannel(settings, session, campaignSnapshot, decision, follows, search)
+            if (work != null) return CampaignWorkSelection.Selected(work)
+        }
+        return CampaignWorkSelection.Idle(CampaignPrioritySelector.noChannelDecision(decisions.last().mode, settings.fallbackToOtherGames))
     }
 
     private fun pruneExpiredChannelSkips(now: Instant) {
@@ -2815,44 +2836,6 @@ class LocalMinerRuntime(
             skipped.selectionLabel(limit = 4),
         )
     }
-
-    private suspend fun selectFromCandidateDecision(
-        settings: AppSettings,
-        session: StoredTwitchSession,
-        campaignSnapshot: List<Campaign>,
-        selectionCampaigns: List<Campaign>,
-        decision: CampaignCandidateDecision,
-        followedChannels: List<Channel>,
-    ): CampaignWorkSelection =
-        when (decision) {
-            is CampaignCandidateDecision.Idle -> CampaignWorkSelection.Idle(decision)
-            is CampaignCandidateDecision.Try -> {
-                announceCandidateDecision(settings, campaignSnapshot, decision)
-                val work = selectCampaignWithChannel(
-                    settings = settings,
-                    session = session,
-                    campaignSnapshot = campaignSnapshot,
-                    decision = decision,
-                    followedChannels = followedChannels,
-                )
-                if (work != null) {
-                    CampaignWorkSelection.Selected(work)
-                } else {
-                    selectFromCandidateDecision(
-                        settings = settings,
-                        session = session,
-                        campaignSnapshot = campaignSnapshot,
-                        selectionCampaigns = selectionCampaigns,
-                        followedChannels = followedChannels,
-                        decision = CampaignPrioritySelector.afterNoChannelDecision(
-                            settings,
-                            selectionCampaigns,
-                            decision.mode,
-                        ),
-                    )
-                }
-            }
-        }
 
     private suspend fun announceCandidateDecision(
         settings: AppSettings,
@@ -2885,8 +2868,8 @@ class LocalMinerRuntime(
         campaignSnapshot: List<Campaign>,
         decision: CampaignCandidateDecision.Try,
         followedChannels: List<Channel>,
+        search: ParticipantSearch,
     ): SelectedCampaignWork? {
-        pruneExpiredChannelSkips(now())
         for (candidate in decision.candidates) {
             appendDebug(
                 "Selection candidate ${candidate.gameName} (${decision.mode.name}); checking eligible channels.",
@@ -2905,22 +2888,23 @@ class LocalMinerRuntime(
 
             updateSnapshot(RuntimePhase.FindingChannel, "Finding eligible live channels")
             val channels = try {
-                loadChannels(session, candidate, followedChannels)
+                loadChannels(session, candidate, followedChannels, search)
             } catch (error: ChannelDiscoveryUnavailableException) {
                 if ((error.cause as? TwitchApiException)?.httpStatus == 429) throw error
                 appendDebug("Selection skipped ${candidate.gameName}: channel discovery failed; trying the next candidate.")
                 continue
             }
-            val selectedChannel = EligibleChannelSelector.select(
+            val eligible = EligibleChannelSelector.candidates(
                 channels = channels,
                 skippedChannelIds = failedChannelSkips.keys,
                 eligibleCampaigns = campaignsForFollowPreference(channels),
             )
+            val selectedChannel = eligible.firstOrNull()
             if (selectedChannel != null) {
                 return SelectedCampaignWork(
                     campaign = candidate,
                     channel = selectedChannel,
-                    channels = channels,
+                    channels = eligible,
                     mode = decision.mode,
                 )
             }
@@ -2947,10 +2931,11 @@ class LocalMinerRuntime(
         skippedChannelIds: Set<Long>,
     ): SelectedCampaignWork? {
         val followedChannels = liveFollows(session)
+        val search = ParticipantSearch(skippedChannelIds)
         for (decision in decisions) {
             for (candidate in decision.candidates) {
                 val channels = try {
-                    withContext(ParticipantSearch(skippedChannelIds)) {
+                    withContext(search) {
                         twitchApiClient.fetchEligibleChannels(session, candidate, followedChannels = followedChannels)
                     }.also {
                         ensureCurrentOperation()
@@ -2964,15 +2949,16 @@ class LocalMinerRuntime(
                     appendDebug("Background promotion check skipped ${candidate.gameName}: candidate lookup failed.")
                     continue
                 }
-                val selectedChannel = EligibleChannelSelector.select(
+                val eligible = EligibleChannelSelector.candidates(
                     channels = channels,
                     skippedChannelIds = skippedChannelIds,
                     eligibleCampaigns = campaignsForFollowPreference(channels),
-                ) ?: continue
+                )
+                val selectedChannel = eligible.firstOrNull() ?: continue
                 return SelectedCampaignWork(
                     campaign = candidate,
                     channel = selectedChannel,
-                    channels = channels,
+                    channels = eligible,
                     mode = decision.mode,
                 )
             }
@@ -3080,9 +3066,10 @@ class LocalMinerRuntime(
         session: StoredTwitchSession,
         campaign: Campaign,
         followedChannels: List<Channel>,
+        search: ParticipantSearch = ParticipantSearch(failedChannelSkips.keys.toSet()),
     ): List<Channel> {
         return try {
-            withContext(ParticipantSearch(failedChannelSkips.keys.toSet())) {
+            withContext(search) {
                 twitchApiClient.fetchEligibleChannels(session, campaign, followedChannels = followedChannels)
             }.also {
                 ensureCurrentOperation()
@@ -3209,6 +3196,7 @@ class LocalMinerRuntime(
         updateSnapshot(
             RuntimePhase.Watching,
             watchingTask,
+            confirmedDropId = progressRefresh.confirmedDropId,
         ) {
             it.copy(
                 campaigns = markSelected(campaignSnapshot, settings),
@@ -3243,16 +3231,14 @@ class LocalMinerRuntime(
         campaign: Campaign,
         campaigns: List<Campaign>,
         channel: Channel,
-    ): CampaignProgressRefresh {
+    ): CampaignProgressRefresh? {
         val channelRequest = channelControlRequests.value.id
         val progressResult = runCatchingCancellable {
             twitchApiClient.currentDrop(session, channel.id)
         }.onFailure { it.throwIfInvalidToken() }
         ensureCurrentOperation()
         if (channelRequest != channelControlRequests.value.id ||
-            snapshot.value.currentChannel?.let { it.id != channel.id || it.broadcastId != channel.broadcastId } == true) {
-            return CampaignProgressRefresh(campaigns, campaign, observation = ProgressObservation.OtherChannel)
-        }
+            snapshot.value.currentChannel?.let { it.id == channel.id && it.broadcastId == channel.broadcastId } != true) return null
         val failure = progressResult.exceptionOrNull()
         if (failure != null) {
             appendDebug("Progress observation unavailable for ${channel.name}; current watch retained.")
@@ -3280,19 +3266,13 @@ class LocalMinerRuntime(
         appendDebug(
             "Progress observation for ${channel.name}: drop ${progress.dropId.take(80)} at ${progress.currentMinutes} minutes.",
         )
+        val observedAt = now()
         val reportedCampaign = campaigns.singleOrNull { candidate ->
             !candidate.stale && candidate.accountStateUsable && candidate.drops.any { drop -> !drop.stale && drop.id == progress.dropId }
-        }
-        if (reportedCampaign == null) {
-            return CampaignProgressRefresh(
-                campaigns = campaigns,
-                campaign = campaign,
-                reportedDropId = progress.dropId,
-                reportedMinutes = progress.currentMinutes,
-                observation = ProgressObservation.UnexpectedDrop,
-            )
-        }
-        val applied = reportedCampaign.applyTwitchProgress(progress)
+        }?.withRewardEligibility(settingsRepository.settings.value, observedAt)
+        // A lingering CurrentDrop for a past reward is not a sample of its successor.
+        val applied = reportedCampaign?.takeIf { it.watchableDrop(progress.dropId, observedAt)?.id == progress.dropId }
+            ?.applyTwitchProgress(progress)
         if (applied !is TwitchProgressUpdate.Updated) {
             return CampaignProgressRefresh(
                 campaigns = campaigns,
@@ -3382,12 +3362,19 @@ class LocalMinerRuntime(
         return ClaimApplication(updatedCampaign, result)
     }
 
+    private fun canAttemptClaim(session: StoredTwitchSession, campaign: Campaign, drop: CampaignDrop): Boolean =
+        !drop.isClaimed && (drop.canClaim || drop.hasCompletedProgress) &&
+            DropClaimResolver.prepare(session, campaign, drop) !is DropClaimPreparation.NotClaimable &&
+            dropClaimHandler.suppressionFor(session, campaign, drop) == null
+
     private fun firstClaimableDrop(
         session: StoredTwitchSession,
         campaign: Campaign,
     ): CampaignDrop? {
-        return campaign.withRewardEligibility(settingsRepository.settings.value, now()).claimableDropsInEarningOrder().firstOrNull { drop ->
-            dropClaimHandler.suppressionFor(session, campaign, drop) == null
+        if (campaign.drops.none { !it.isClaimed && (it.canClaim || it.hasCompletedProgress) }) return null
+        val eligible = campaign.withRewardEligibility(settingsRepository.settings.value, now())
+        return eligible.drops.inEarningOrder().firstOrNull { drop ->
+            canAttemptClaim(session, eligible, drop)
         }
     }
 
@@ -3592,6 +3579,7 @@ class LocalMinerRuntime(
     private suspend fun updateSnapshot(
         phase: RuntimePhase,
         task: String,
+        confirmedDropId: String? = null,
         transform: (RuntimeSnapshot) -> RuntimeSnapshot = { it },
     ) {
         val guard = currentCoroutineContext()[RuntimeOperationGuard]
@@ -3600,13 +3588,19 @@ class LocalMinerRuntime(
         _snapshot.update { current ->
             guard?.ensureCurrent()
             val updated = transform(current)
-            // A confirmed observation belongs to one watch only. Do not announce recovery on
-            // a channel switch before Twitch has reported the new session's progress.
-            val clearProgress = phase in setOf(RuntimePhase.Stopped, RuntimePhase.Authenticating) ||
-                (updated.progressStatus == "confirmed" && current.progressStatus == "confirmed" &&
-                    (phase != RuntimePhase.Watching || updated.currentChannel?.id != current.currentChannel?.id ||
-                        updated.currentChannel?.broadcastId != current.currentChannel?.broadcastId ||
-                        updated.activeCampaign?.id != current.activeCampaign?.id))
+            // A sample may complete one reward and leave a different reward active.
+            // Only the reported reward can acquire a confirmation on this update.
+            val progress = when {
+                phase == RuntimePhase.Stopped || phase == RuntimePhase.Authenticating -> "not_checked"
+                confirmedDropId != null ->
+                    if (phase == RuntimePhase.Watching && confirmedDropId == updated.activeDrop?.id) "confirmed" else "not_checked"
+                updated.progressStatus != "confirmed" -> updated.progressStatus
+                phase != RuntimePhase.Watching || updated.activeDrop?.id != current.activeDrop?.id ||
+                    updated.currentChannel?.id != current.currentChannel?.id ||
+                    updated.currentChannel?.broadcastId != current.currentChannel?.broadcastId ||
+                    updated.activeCampaign?.id != current.activeCampaign?.id -> "not_checked"
+                else -> "confirmed"
+            }
             updated.copy(
                 loginAttempt = if (phase in setOf(RuntimePhase.Connecting, RuntimePhase.Authenticating) &&
                     updated.account.state in setOf(LoginState.LoginRequired, LoginState.Verifying) && task != "Twitch login required") authRunGeneration
@@ -3618,8 +3612,8 @@ class LocalMinerRuntime(
                 claimRevision = claimHistory.revision,
                 claimIssue = if (dropClaimHandler.paused)
                     "Claims paused. Restore the preserved history file or fix storage permissions. Retrying with inventory." else null,
-                progressStatus = if (clearProgress) "not_checked" else updated.progressStatus,
-                progressStatusDetail = if (clearProgress) null else updated.progressStatusDetail,
+                progressStatus = progress,
+                progressStatusDetail = if (progress == "not_checked" || progress == "confirmed") null else updated.progressStatusDetail,
             )
         }
     }
@@ -3711,9 +3705,10 @@ private fun RuntimeSnapshot.matchesActiveWatch(
         activeDrop == drop &&
         !channelSearchInProgress
 
-internal fun Campaign.awaitingTvClaimEvidence(): Boolean = publicCatalog && drops.any {
+internal fun Campaign.awaitingTvClaimEvidence(dropId: String? = null): Boolean = publicCatalog && !stale && accountStateUsable && drops.any {
     // Retained minutes come only from prior Twitch observations, never an estimate/catalog.
-    !it.isClaimed && !claimRequiresAccountLink(it) && it.requiredMinutes > 0 && it.currentMinutes >= it.requiredMinutes &&
+    (dropId == null || it.id == dropId) && !it.stale && !it.isClaimed && !claimRequiresAccountLink(it) &&
+        it.requiredMinutes > 0 && it.currentMinutes >= it.requiredMinutes &&
         (!it.progressKnown || !it.claimEvidenceKnown || it.claimId.isNullOrBlank())
 }
 
@@ -3925,11 +3920,6 @@ internal object ProgressRecoveryPolicy {
         }
 }
 
-internal object ActiveWatchGuard {
-    fun shouldStopForExcludedCampaign(settings: AppSettings, campaign: Campaign, now: Instant = Instant.now()): Boolean =
-        settings.isCampaignExcluded(campaign) || campaign.withRewardEligibility(settings, now).watchableDrop(now = now) == null
-}
-
 internal data class CampaignIdleStatus(
     val task: String,
     val activityTitle: String,
@@ -4067,9 +4057,15 @@ internal object CampaignPrioritySelector {
         settings: AppSettings,
         campaigns: List<Campaign>,
         now: Instant = Instant.now(),
-    ): CampaignCandidateDecision {
+    ): CampaignCandidateDecision = orderedDecisions(settings, campaigns, now).firstOrNull()
+        ?: noWorkDecision(settings, campaigns, now)
+
+    fun noWorkDecision(
+        settings: AppSettings,
+        campaigns: List<Campaign>,
+        now: Instant,
+    ): CampaignCandidateDecision.Idle {
         val selectableCampaigns = campaigns.withoutExcludedCampaigns(settings, now)
-        orderedDecisions(settings, selectableCampaigns, now).firstOrNull()?.let { return it }
 
         val waitingForLink = selectableCampaigns.any { campaign ->
             (settings.allowsCampaign(campaign) || settings.fallbackToOtherGames) &&
@@ -4091,17 +4087,15 @@ internal object CampaignPrioritySelector {
             )
         }
 
-        val prioritiesComplete = prioritizedGamesComplete(settings, selectableCampaigns)
-        val prioritiesExcluded = prioritizedGamesCompleteOrExcluded(settings, campaigns)
         if (!settings.fallbackToOtherGames) {
             return when {
-                prioritiesComplete -> CampaignCandidateDecision.Idle(
+                prioritizedGamesComplete(settings, selectableCampaigns) -> CampaignCandidateDecision.Idle(
                     task = "All prioritized games are complete",
                     detail = "Fallback to other games is disabled.",
                     activityTitle = "Priority mining idle",
                 )
 
-                prioritiesExcluded -> CampaignCandidateDecision.Idle(
+                prioritizedGamesCompleteOrExcluded(settings, campaigns) -> CampaignCandidateDecision.Idle(
                     task = "Prioritized campaigns are excluded",
                     detail = "Fallback to other games is disabled.",
                     activityTitle = "Priority mining idle",
@@ -4121,98 +4115,26 @@ internal object CampaignPrioritySelector {
         )
     }
 
-    fun afterNoPrioritizedChannelDecision(
-        settings: AppSettings,
-        campaigns: List<Campaign>,
-    ): CampaignCandidateDecision =
-        afterNoChannelDecision(settings, campaigns, CampaignSelectionMode.Prioritized)
-
-    fun afterNoChannelDecision(
-        settings: AppSettings,
-        campaigns: List<Campaign>,
-        mode: CampaignSelectionMode,
-        now: Instant = Instant.now(),
-    ): CampaignCandidateDecision {
-        val selectableCampaigns = campaigns.withoutExcludedCampaigns(settings, now)
-        if (!settings.fallbackToOtherGames) {
-            return noChannelDecision(mode)
-        }
-
-        return orderedDecisions(settings, selectableCampaigns, now)
-            .firstOrNull { decision ->
-                decision.mode.priorityRank(settings) > mode.priorityRank(settings)
-            }
-            ?: CampaignCandidateDecision.Idle(
-                task = "No fallback game has an eligible live channel",
-                detail = "Priority and all linked or unlinked fallback stages currently have no eligible live channel.",
-                activityTitle = "Fallback idle",
-                retry = CampaignIdleRetry.WatchInterval,
-            )
+    fun noChannelDecision(mode: CampaignSelectionMode, fallback: Boolean): CampaignCandidateDecision.Idle = when {
+        fallback -> CampaignCandidateDecision.Idle(
+            task = "No fallback game has an eligible live channel",
+            detail = "Priority and all linked or unlinked fallback stages currently have no eligible live channel.",
+            activityTitle = "Fallback idle",
+            retry = CampaignIdleRetry.WatchInterval,
+        )
+        mode == CampaignSelectionMode.Prioritized -> CampaignCandidateDecision.Idle(
+            task = "No prioritized games have eligible live channels",
+            detail = "Fallback to other games is disabled.",
+            activityTitle = "Priority mining idle",
+            retry = CampaignIdleRetry.WatchInterval,
+        )
+        else -> CampaignCandidateDecision.Idle(
+            task = "No eligible live channel found",
+            detail = "Auto Mode found eligible campaigns, but no eligible live channel is currently available.",
+            activityTitle = "No eligible live channel",
+            retry = CampaignIdleRetry.WatchInterval,
+        )
     }
-
-    fun noChannelDecision(mode: CampaignSelectionMode): CampaignCandidateDecision.Idle =
-        when (mode) {
-            CampaignSelectionMode.Auto -> CampaignCandidateDecision.Idle(
-                task = "No eligible live channel found",
-                detail = "Auto Mode found eligible campaigns, but no eligible live channel is currently available.",
-                activityTitle = "No eligible live channel",
-                retry = CampaignIdleRetry.WatchInterval,
-            )
-
-            CampaignSelectionMode.Prioritized -> CampaignCandidateDecision.Idle(
-                task = "No prioritized games have eligible live channels",
-                detail = "Fallback to other games is disabled.",
-                activityTitle = "Priority mining idle",
-                retry = CampaignIdleRetry.WatchInterval,
-            )
-
-            CampaignSelectionMode.LinkedClaimedProgress,
-            CampaignSelectionMode.UnlinkedClaimedProgress,
-            CampaignSelectionMode.LinkedViewingProgress,
-            CampaignSelectionMode.UnlinkedViewingProgress,
-            CampaignSelectionMode.LinkedFallback,
-            CampaignSelectionMode.Unlinked -> CampaignCandidateDecision.Idle(
-                task = "No fallback game has an eligible live channel",
-                detail = "Priority and all linked or unlinked fallback stages currently have no eligible live channel.",
-                activityTitle = "Fallback idle",
-                retry = CampaignIdleRetry.WatchInterval,
-            )
-        }
-
-    fun prioritizedCandidates(
-        settings: AppSettings,
-        campaigns: List<Campaign>,
-        now: Instant = Instant.now(),
-    ): List<Campaign> {
-        val earnableCampaigns = campaigns
-            .withoutExcludedCampaigns(settings, now)
-            .filter { campaign ->
-                !campaign.isLocallyComplete &&
-                    campaign.watchableDrop(now = now) != null &&
-                    (
-                        campaign.canEarnLocallyAt(now) ||
-                            (settings.fallbackToOtherGames && campaign.canTryUnlinkedLocallyAt(now))
-                        )
-            }
-        return settings.selectedGamePriority.flatMap { gameName ->
-            earnableCampaigns.filter { campaign ->
-                campaign.gameName.equals(gameName, ignoreCase = true)
-            }.ranked(settings, now)
-        }
-    }
-
-    fun autoFallbackCandidates(settings: AppSettings, campaigns: List<Campaign>): List<Campaign> =
-        fallbackCandidates(settings, campaigns)
-            .filter { campaign -> campaign.canProbeAccount }
-
-    fun unlinkedCandidates(settings: AppSettings, campaigns: List<Campaign>): List<Campaign> =
-        if (settings.fallbackToOtherGames) {
-            fallbackCandidates(settings, campaigns)
-                .filter { campaign -> campaign.canTryUnlinkedLocally }
-                .ranked(settings, Instant.now())
-        } else {
-            emptyList()
-        }
 
     fun higherPriorityDecisions(
         settings: AppSettings,
@@ -4223,10 +4145,12 @@ internal object CampaignPrioritySelector {
     ): List<CampaignCandidateDecision.Try> {
         if (currentMode == CampaignSelectionMode.Prioritized && currentCampaign != null) {
             val currentIndex = settings.gamePriorityIndex(currentCampaign.gameName) ?: return emptyList()
-            val earlierCandidates = prioritizedCandidates(settings, campaigns, now).filter { campaign ->
+            if (currentIndex == 0) return emptyList()
+            val earlier = campaigns.filter { campaign ->
                 val candidateIndex = settings.gamePriorityIndex(campaign.gameName)
                 candidateIndex != null && candidateIndex < currentIndex
             }
+            val earlierCandidates = orderedCandidates(settings, earlier, now)
             return if (earlierCandidates.isEmpty()) {
                 emptyList()
             } else {
@@ -4256,8 +4180,13 @@ internal object CampaignPrioritySelector {
         now: Instant = Instant.now(),
     ): CampaignSelectionMode? {
         val eligible = campaign.withRewardEligibility(settings, now)
-        val canEarn = eligible.canEarnLocallyAt(now) && eligible.watchableDrop(now = now) != null
-        val canTryUnlinked = eligible.canTryUnlinkedLocallyAt(now) && eligible.watchableDrop(now = now) != null
+        if (eligible.watchableDrop(now = now) == null) return null
+        return modeForWatchableCampaign(settings, eligible, now)
+    }
+
+    fun modeForWatchableCampaign(settings: AppSettings, eligible: Campaign, now: Instant): CampaignSelectionMode? {
+        val canEarn = eligible.canEarnLocallyAt(now)
+        val canTryUnlinked = eligible.canTryUnlinkedLocallyAt(now)
         if (settings.isGamePrioritized(eligible.gameName)) {
             return if (
                 canEarn ||
@@ -4291,13 +4220,11 @@ internal object CampaignPrioritySelector {
         }
     }
 
-    fun prioritizedGamesComplete(settings: AppSettings, campaigns: List<Campaign>): Boolean {
+    private fun prioritizedGamesComplete(settings: AppSettings, campaigns: List<Campaign>): Boolean {
         if (!settings.hasGamePriority) {
             return false
         }
-        val selectableCampaigns = campaigns
-            .withoutExcludedCampaigns(settings)
-            .filterNot { it.expired }
+        val selectableCampaigns = campaigns.filterNot { it.expired }
         return settings.selectedGamePriority.all { gameName ->
             val gameCampaigns = selectableCampaigns.filter { campaign ->
                 campaign.gameName.equals(gameName, ignoreCase = true)
@@ -4328,107 +4255,46 @@ internal object CampaignPrioritySelector {
         }
     }
 
-    private fun orderedDecisions(
+    /** Evaluate each reward graph once per selection, then consume priority groups in order. */
+    fun orderedDecisions(
         settings: AppSettings,
         campaigns: List<Campaign>,
         now: Instant,
     ): List<CampaignCandidateDecision.Try> {
-        val selectableCampaigns = campaigns.withoutExcludedCampaigns(settings, now)
+        val byMode = campaigns.withoutExcludedCampaigns(settings, now).groupBy { campaign ->
+            if (campaign.watchableDrop(now = now) == null) null else modeForWatchableCampaign(settings, campaign, now)
+        }
         val decisions = mutableListOf<CampaignCandidateDecision.Try>()
         if (settings.hasGamePriority) {
-            prioritizedCandidates(settings, selectableCampaigns, now)
-                .takeIf { candidates -> candidates.isNotEmpty() }
-                ?.let { candidates ->
-                    decisions += CampaignCandidateDecision.Try(
-                        mode = CampaignSelectionMode.Prioritized,
-                        candidates = candidates,
-                        task = "Selecting prioritized campaign",
-                        detail = "Trying all prioritized games in saved order.",
-                    )
-                }
+            val games = byMode[CampaignSelectionMode.Prioritized].orEmpty().groupBy { settings.gamePriorityIndex(it.gameName) }
+            decisions.addStage(
+                mode = CampaignSelectionMode.Prioritized,
+                candidates = settings.selectedGamePriority.indices.flatMap { games[it].orEmpty().ranked(settings, now) },
+                task = "Selecting prioritized campaign",
+                detail = "Trying all prioritized games in saved order.",
+            )
         }
-
         if (!settings.fallbackToOtherGames) {
-            if (!settings.hasGamePriority) {
-                autoCandidates(settings, selectableCampaigns, now)
-                    .takeIf { candidates -> candidates.isNotEmpty() }
-                    ?.let { candidates ->
-                        decisions += CampaignCandidateDecision.Try(
-                            mode = CampaignSelectionMode.Auto,
-                            candidates = if (settings.deadlineAware) candidates.ranked(settings, now) else candidates,
-                            task = "Auto Mode selecting campaign",
-                            detail = "No game priority is set.",
-                        )
-                    }
-            }
+            val candidates = byMode[CampaignSelectionMode.Auto].orEmpty()
+            decisions.addStage(
+                mode = CampaignSelectionMode.Auto,
+                candidates = if (settings.deadlineAware) candidates.ranked(settings, now) else candidates,
+                task = "Auto Mode selecting campaign",
+                detail = "No game priority is set.",
+            )
             return decisions
         }
-
-        val fallbackCandidates = fallbackCandidates(settings, selectableCampaigns, now)
-        val linkedClaimed = fallbackCandidates.filter { campaign ->
-            campaign.canProbeAccount && campaign.hasClaimedDropProgress
-        }
-        val unlinkedClaimed = fallbackCandidates.filter { campaign ->
-            campaign.canTryUnlinkedLocallyAt(now) && campaign.hasClaimedDropProgress
-        }
-        val linkedViewing = fallbackCandidates.filter { campaign ->
-            campaign.canProbeAccount && !campaign.hasClaimedDropProgress && campaign.hasViewingProgress(now)
-        }
-        val unlinkedViewing = fallbackCandidates.filter { campaign ->
-            campaign.canTryUnlinkedLocallyAt(now) && !campaign.hasClaimedDropProgress && campaign.hasViewingProgress(now)
-        }
-        val linkedFresh = fallbackCandidates.filter { campaign ->
-            campaign.canProbeAccount && !campaign.hasClaimedDropProgress && !campaign.hasViewingProgress(now)
-        }
-        val unlinkedFresh = fallbackCandidates.filter { campaign ->
-            campaign.canTryUnlinkedLocallyAt(now) && !campaign.hasClaimedDropProgress && !campaign.hasViewingProgress(now)
-        }
-
-        val candidatesByPriority = mapOf(
-            AutoModePriority.LinkedClaimedProgress to linkedClaimed,
-            AutoModePriority.UnlinkedClaimedProgress to unlinkedClaimed,
-            AutoModePriority.LinkedViewingProgress to linkedViewing,
-            AutoModePriority.UnlinkedViewingProgress to unlinkedViewing,
-            AutoModePriority.LinkedFresh to linkedFresh,
-            AutoModePriority.UnlinkedFresh to unlinkedFresh,
-        )
-        settings.autoModePriorityOrder.forEach { priority ->
+        for (priority in settings.autoModePriorityOrder) {
+            val mode = priority.selectionMode(settings)
             decisions.addStage(
-                mode = priority.selectionMode(settings),
-                candidates = candidatesByPriority.getValue(priority).ranked(settings, now),
+                mode = mode,
+                candidates = byMode[mode].orEmpty().ranked(settings, now),
                 task = priority.selectionTask(settings),
                 detail = "No higher-priority stream is currently available.",
             )
         }
         return decisions
     }
-
-    private fun autoCandidates(
-        settings: AppSettings,
-        campaigns: List<Campaign>,
-        now: Instant,
-    ): List<Campaign> =
-        campaigns
-            .withoutExcludedCampaigns(settings, now)
-            .filter { campaign ->
-                campaign.canEarnLocallyAt(now) &&
-                    !campaign.isLocallyComplete &&
-                    campaign.watchableDrop(now = now) != null
-            }
-
-    private fun fallbackCandidates(
-        settings: AppSettings,
-        campaigns: List<Campaign>,
-        now: Instant = Instant.now(),
-    ): List<Campaign> =
-        campaigns
-            .withoutExcludedCampaigns(settings, now)
-            .filter { campaign ->
-                !campaign.isLocallyComplete &&
-                    campaign.watchableDrop(now = now) != null &&
-                    (campaign.canEarnLocallyAt(now) || campaign.canTryUnlinkedLocallyAt(now)) &&
-                    (!settings.hasGamePriority || !settings.isGamePrioritized(campaign.gameName))
-            }
 
     private fun MutableList<CampaignCandidateDecision.Try>.addStage(
         mode: CampaignSelectionMode,
@@ -4721,6 +4587,25 @@ private sealed class CampaignWorkSelection {
     }
 }
 
+/** Scoped to one mining run. Reuse only a newly verified candidate, never stale channel metadata. */
+private data class PreviousWatch(
+    val identity: WatchIdentity,
+    val login: String,
+    val manuallySelected: Boolean,
+    val nextPollAt: Instant?,
+    val nextStatusAt: Instant,
+    val confirmed: Boolean,
+) {
+    fun eligibleChannel(work: SelectedCampaignWork): Channel? {
+        if (identity.campaign != work.campaign.id) return null
+        val fresh = work.channels.firstOrNull { it.id == identity.channel && it.login.equals(login, ignoreCase = true) }
+            ?: return null
+        // Viewer count changes alone should not switch an uninterrupted watch.
+        return fresh.takeIf { manuallySelected || it.id == work.channel.id ||
+            (it.broadcastId == identity.broadcast && it.aclBased == work.channel.aclBased && it.followed == work.channel.followed) }
+    }
+}
+
 private data class SelectedCampaignWork(
     val campaign: Campaign,
     val channel: Channel,
@@ -4760,6 +4645,8 @@ private data class CampaignProgressRefresh(
     val reportedMinutes: Int? = null,
     val observation: ProgressObservation,
 ) {
+    val confirmedDropId: String? get() = reportedDropId.takeIf { observation.isConfirmed }
+
     fun unknownDropRefreshDetail(channel: Channel): String {
         val dropLabel = reportedDropId
             ?.takeIf(String::isNotBlank)
@@ -4883,6 +4770,7 @@ private fun Campaign.progressPriorityRank(now: Instant): Int = when {
 }
 
 private fun List<Campaign>.ranked(settings: AppSettings, now: Instant): List<Campaign> {
+    if (size < 2) return this
     if (!settings.deadlineAware) return sortedWith(campaignProgressComparator(now))
     val timing = associate { it.id to it.timing(now) }
     return sortedWith(compareBy<Campaign> { timing.getValue(it.id).rank }

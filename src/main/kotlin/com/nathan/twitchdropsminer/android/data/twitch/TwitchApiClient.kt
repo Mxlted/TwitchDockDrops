@@ -746,14 +746,25 @@ class TwitchApiClient(
             return eligibleParticipants(session, campaign, limit, followedChannels)
         }
 
+        val directory = fetchDirectory(session, campaign, limit)
+        if (followedChannels.isEmpty()) return directory
+        return includeVerifiedFollows(session, campaign, directory, followedChannels)
+    }
+
+    private suspend fun fetchDirectory(session: StoredTwitchSession, campaign: Campaign, limit: Int): List<Channel> {
+        val search = currentCoroutineContext()[ParticipantSearch]
+        val key = Triple(session.userId, campaign.gameName, limit)
+        if (search != null && key in search.emptyDirectories) return emptyList()
+
         val slugResponse = gql(
             session,
             TwitchOperation.SlugRedirect.request(
                 buildJsonObject { put("name", campaign.gameName) },
             ),
         )
-        val slug = slugResponse.path("data", "game")["slug"].asStringOrNull()
-            ?: campaign.gameName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+        val suppliedSlug = (slugResponse.path("data", "game")["slug"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        val slug = suppliedSlug ?: campaign.gameName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
 
         val directoryResponse = gql(
             session,
@@ -778,18 +789,23 @@ class TwitchApiClient(
             ),
         )
 
-        val streams = directoryResponse.path("data", "game", "streams")["edges"].asArray()
+        val edges = directoryResponse.path("data", "game", "streams")["edges"]
+        // Only an explicit empty page can rule out the same directory in this search.
+        // Errors, malformed lists, restrictions and follow verification remain independent.
+        if (edges is JsonArray && edges.isEmpty() && suppliedSlug != null &&
+            directoryResponse["errors"].asArray().isEmpty() && slugResponse["errors"].asArray().isEmpty()) {
+            search?.emptyDirectories?.add(key)
+        }
+        val streams = edges.asArray()
         val channels = streams.take(MaxAclChannelChecks).mapNotNull { edge ->
             edge.path("node").asObjectOrNull()?.toDirectoryChannel(
                 gameName = campaign.gameName,
                 dropsEnabled = true,
             )
         }.filter { it.online && it.dropsEnabled }.distinctBy { it.id }
-        val directory = channels.mapConcurrent(MaxConcurrentTwitchLookups) { channel ->
+        return channels.mapConcurrent(MaxConcurrentTwitchLookups) { channel ->
             channel.takeIf { checkChannelEligibility(session, channel.id) }
         }.filterNotNull()
-        if (followedChannels.isEmpty()) return directory
-        return includeVerifiedFollows(session, campaign, directory, followedChannels)
     }
 
     private suspend fun eligibleParticipants(
@@ -1889,7 +1905,8 @@ internal class SessionSignals(
 internal class ExpectedBrowserAccount(val userId: String) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<ExpectedBrowserAccount>
 }
-/** A snapshot of the runtime's cooldowns. Never widen an exhausted allow-list to directory search. */
+/** One sequential scan of bounded campaign candidates. No directory result survives a new search. */
 internal class ParticipantSearch(val skipped: Set<Long>) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    val emptyDirectories = mutableSetOf<Triple<String, String, Int>>()
     companion object Key : kotlin.coroutines.CoroutineContext.Key<ParticipantSearch>
 }

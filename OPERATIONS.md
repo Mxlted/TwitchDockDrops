@@ -501,7 +501,10 @@ Under **Settings**, enable **Prefer channels I follow** to favor followed stream
 same eligible rewards. Streamer-specific rewards keep their place. The miner can discover
 eligible follows outside the top directory results.
 The preference starts off and takes effect on the next channel search. A manually selected stream
-continues until the usual switch or failover conditions apply.
+survives an inventory refresh when the same campaign wins and the channel is still in the eligible
+results. Viewer-count changes alone do not move a healthy automatic watch to a different streamer.
+Higher-priority campaigns, a channel falling out of the eligible results, and failover can still
+change the watch. Manual choices last only for the current mining run.
 
 In **Campaigns**, **Waiting for account link** means Twitch reported the game account as unlinked.
 Use the campaign's **Link account** button when available, then refresh inventory. A running miner
@@ -528,9 +531,11 @@ same account.
 The miner polls stream playlists about every ten seconds and sends HEAD requests for newly listed
 segments. It reads metadata and response headers without downloading or playing stream video/audio.
 Authenticated `minute-watched` events remain auxiliary, at most once per 59 seconds. **Settings →
-Progress check** controls how often Twitch-reported progress is checked (default 59 seconds), not
-stream polling. Accepted watch requests alone do not prove credit; compare the actual minute count
-in Twitch inventory. This path incorporates the upstream v2.2.1 stalled-progress repair.
+Progress check** controls how often the miner checks Twitch-reported progress (default 59 seconds).
+Refreshing inventory keeps the current broadcast's playlist schedule and three-minute live check.
+If Twitch delays a TV claim identifier, the miner checks again after a minute while other eligible
+rewards can keep earning. Check the actual minute count in Twitch inventory to confirm credit.
+This path incorporates the upstream v2.2.1 stalled-progress repair.
 If a deployment still uses the older telemetry-only version, rebuild the app from this checkout
 using the existing browser-enabled Compose command above, preserving its data volume. Reconnect
 only when session/proof status requires it; reconnecting alone does not install the transport fix.

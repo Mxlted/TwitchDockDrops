@@ -3,6 +3,39 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Mining and channel continuity · 2026-12-13
+
+Review based on `e4d375b`. The first five synthetic cases in `WatchFlowTest` reproduced an
+overridden manual selection, duplicate playlist polls, an inventory request preempting a due
+watch, repeated reselection while a TV claim was pending, and a report for an old reward
+confirming the next one.
+
+- [x] Revalidate campaign priority, channel eligibility, cooldowns and broadcast identity on
+  refresh. Preserve the same watch's poll and live-check deadlines. With refreshes at three
+  and eight seconds, the controlled ten-second window now has two polls instead of four.
+- [x] Group candidates once per search and avoid repeatedly ordering the same claim chain.
+  Two campaigns sharing an empty directory required two loopback HTTP requests instead of
+  four. The next search detected a new live stream. A partial response allowed another lookup.
+- [x] Match progress to an eligible drop. Changing a filter or completing a reward that needs
+  account linking leaves the next reward unconfirmed until its own progress report arrives.
+- [x] A final minute for another compatible campaign can trigger its claim. Confirmed prerequisites
+  unlock the next reward on the same watch. A pending TV reward leaves independent work running
+  until Twitch supplies claim evidence.
+
+Gradle 9.5.1 on JDK 21.0.8 passed `--offline clean test installDist`. All 425 JVM tests in 39
+suites passed with zero skips, including 14 new `WatchFlowTest` cases. The installed distribution
+passed `GET /api/health` on loopback with disposable storage. All 120 files in `docker-server/`
+matched the reviewed sources by SHA-256. Both Compose configurations passed quiet validation
+in the root and copy. Docker Desktop's selected `desktop-linux` engine was stopped, so image
+builds and container checks were skipped.
+
+Pending operator checks include monitoring actual Twitch minutes with the dashboard closed,
+refreshing after a manual switch, offline and stalled-stream failover, overlapping campaigns,
+and confirming a claim in history. If using TV, check delayed claim eligibility. The previous
+sign-in, renewal, restart and longer-running checks below remain open. This JVM change did not
+touch client or worker scripts. Node, browser, manual UI, live Twitch and Discord checks were
+skipped. No deployment was performed.
+
 ## Reliability corrections · 2026-12-12
 
 ### Scope of the evidence

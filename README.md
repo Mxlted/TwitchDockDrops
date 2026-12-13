@@ -166,7 +166,8 @@ The interface is a flat, Twitch-purple dashboard that keeps the important parts 
   service version, uptime, and Twitch connection. Enable **Prefer channels I follow** to favor a
   followed stream when the available rewards match. The preference defaults to off.
 - **Switch channel** opens a compatible live-channel picker. The current channel keeps running until
-  you select an alternative.
+  you select an alternative. During this mining run, inventory refreshes keep your choice while the
+  same campaign stays selected and the channel still appears in the eligible results.
 - Views are bookmarkable (`/#campaigns`), and an offline banner appears if the local host stops
   responding.
 
