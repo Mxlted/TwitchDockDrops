@@ -3,6 +3,33 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Dashboard capture test cleanup · 2026-12-13
+
+One server build of `229ccc9` failed in the dashboard capture failure test with
+`java.io.IOException at ForEachOps.java:184`. The operator's retry succeeded. The short log
+does not identify the file or the underlying exception. The original test passed 120 isolated
+trials on Windows and another 120 in the Linux Docker builder.
+
+Holding the restored account's inventory refresh open demonstrated that the test could return
+with that refresh still running. Closing the dashboard bridge leaves the JVM runtime responsible
+for validation and inventory. Its log writes could overlap JUnit's temporary directory cleanup.
+The test now closes the bridge, waits for runtime shutdown and closes the mock server. It checks
+the restored account, verifies the refresh exited and reopens the encrypted login from disk.
+The shutdown assertion failed with the old cleanup. The revised test passed 120 consecutive
+trials on each platform. Production code and Docker build instructions are unchanged.
+
+Gradle 9.5.1 on JDK 21.0.8 passed `clean test installDist` offline on Windows with 425 tests
+in 39 suites and zero skips. Node passed 86 tests and skipped two POSIX process checks on
+Windows. All 120 upload paths and SHA-256 hashes matched. Base and browser-enabled Compose
+validation passed in the repository and the upload folder.
+
+Docker Desktop built both images from `docker-server/` using temporary image tags. The app's
+Linux `gradle --no-daemon clean test installDist` step passed in 3m 23s. Both isolated containers
+ran as non-root with read-only roots and zero restarts. The app passed its Compose health
+check before and after the browser started. The check used disposable storage, no external
+network and no published ports. Test containers and tags were removed. No production stack,
+live Twitch, Discord, manual UI or browser capture checks were run.
+
 ## Mining and channel continuity · 2026-12-13
 
 Review based on `e4d375b`. The first five synthetic cases in `WatchFlowTest` reproduced an

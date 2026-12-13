@@ -43,6 +43,7 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -999,7 +1000,15 @@ class LocalMinerRuntimeExecutionTest {
         val store = sessionStore()
         val saved = storedSession()
         store.saveTwitchSession(saved)
-        val runtime = runtime(store, AuthenticationTwitchApi())
+        // Restoring the saved login starts a refresh independently of the dashboard bridge.
+        val refreshAccount = CompletableDeferred<String>()
+        val refreshFinished = AtomicBoolean()
+        val api = object : TwitchApi by AuthenticationTwitchApi() {
+            override suspend fun fetchCampaignInventory(session: StoredTwitchSession): CampaignInventory {
+                refreshAccount.complete(session.userId)
+                try { awaitCancellation() } finally { refreshFinished.set(true) }
+            }
+        }
         val cancelled = AtomicBoolean()
         var viewId = ""
         val server = okhttp3.mockwebserver.MockWebServer()
@@ -1013,17 +1022,26 @@ class LocalMinerRuntimeExecutionTest {
                     """{"id":"$viewId","state":"failed","sequence":0,"error":"capture_failed","detail":"secret-upstream-body"}""" else "{}")
             }
         }
-        server.start()
-        val bridge = app.twitchdockdrops.DashboardLogin(runtime, server.port)
-        try {
-            bridge.start(runtime.startManagedBrowserAuthentication())
-            withTimeout(5000) { while (!cancelled.get()) delay(20) }
-            val view = bridge.view().toString()
-            assertTrue(view.contains("verified Drops access"))
-            assertFalse(view.contains("secret-upstream-body"))
-            assertEquals(saved.accessToken, store.twitchSession()?.accessToken)
-            withTimeout(2000) { runtime.snapshot.first { it.account.isAuthenticated && it.account.userId == saved.userId } }
-        } finally { bridge.close(); server.close() }
+        server.use {
+            server.start()
+            val runtime = runtime(store, api)
+            try {
+                app.twitchdockdrops.DashboardLogin(runtime, server.port).use { bridge ->
+                    bridge.start(runtime.startManagedBrowserAuthentication())
+                    withTimeout(5000) { while (!cancelled.get()) delay(20) }
+                    val view = bridge.view().toString()
+                    assertTrue(view.contains("verified Drops access"))
+                    assertFalse(view.contains("secret-upstream-body"))
+                    assertEquals(saved.accessToken, store.twitchSession()?.accessToken)
+                    withTimeout(2000) { runtime.snapshot.first { it.account.isAuthenticated && it.account.userId == saved.userId } }
+                    assertEquals(saved.userId, withTimeout(2000) { refreshAccount.await() })
+                }
+            } finally {
+                runtime.stopMiningAndJoin(shutdown = true)
+            }
+        }
+        assertTrue(refreshFinished.get(), "The restored refresh must exit before temporary storage is released")
+        assertEquals(saved, sessionStore().twitchSession())
     }
 
     @Test fun `dashboard bridge validates renewals redacts view and stops a revoked lease`(): Unit = runBlocking {
