@@ -97,6 +97,7 @@ test('a settings health change preserves the active timing slider and draft',()=
   d.applyState(data);
   assert.match(d.app.innerHTML,/Waiting to retry/);
   assert.equal(d.slider().value,'87');
+  assert.equal(d.slider().ariaValueText,'87 seconds');
   assert.equal(d.document.activeElement,d.slider());
 });
 test('history reacts to a new revision and ignores repeated state with no change', async()=>{
@@ -138,6 +139,27 @@ test('an active pointer keeps its original range element through health and unre
   assert.equal(d.slider().value,'94');
   assert.equal(d.document.activeElement,d.slider());
   assert.equal(d.document.scrollingElement.scrollTop,415);
+});
+
+test('a cancelled timing gesture restores the saved value and releases deferred updates', async () => {
+  const d = dashboard();
+  d.ui.view = 'settings';
+  const data = d.previewState();
+  d.applyState(data);
+  for (const type of ['pointercancel','lostpointercapture','blur']) {
+    const input = d.slider();
+    d.listeners.pointerdown({target:input,pointerId:4});
+    input.value = '133';
+    data.server.uptimeSeconds += 120;
+    d.applyState(data);
+    assert.equal(d.slider(),input);
+    d.listeners[type]({type,pointerId:4});
+    assert.equal(input.value,String(data.settings.watchIntervalSeconds));
+    assert.equal(input.ariaValueText,input.value+' seconds');
+    await new Promise(resolve => setTimeout(resolve,5));
+    assert.notEqual(d.slider(),input);
+    assert.equal(d.ui.rangePointer,null);
+  }
 });
 
 test('history failures retry three times, stop on exhaustion and recover on reconnect', async () => {

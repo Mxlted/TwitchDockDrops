@@ -905,7 +905,12 @@ polling fallback rather than creating unbounded virtual threads. The browser use
 unavailable. State updates replace the current view only when its rendered markup changes, and the
 page entrance animation is reserved for initial load and explicit navigation so updates do not
 discard focus. Settings patches health-only updates in place, defers wider replacements during
-range input and restores keyboard drafts, focus, selection and scroll. Active drop and channel links are emitted only for validated HTTPS `twitch.tv`
+range input and restores keyboard drafts, focus, selection and scroll. Canceling a slider gesture
+restores the saved timing. If the server rejects a timing or rank change, the control returns to
+its saved value unless the user has already changed it again. The campaign, category and claim
+search fields update their results in place while typing, preserving the browser's undo history.
+The header announces miner status changes and navigation moves focus to the destination heading.
+Active drop and channel links are emitted only for validated HTTPS `twitch.tv`
 destinations; channel links use the serialized canonical login while visible labels retain Twitch's
 display name. Campaign names in the campaign list, active watch card, and Up next reuse the serialized
 `campaignUrl` with the same HTTPS Twitch validation, a subtle external-link indicator, and a new tab.
@@ -913,15 +918,35 @@ Missing or rejected URLs leave the campaign name as escaped plain text.
 Linked/unlinked campaign filters remain browser-local presentation state. Priorities
 missing from a partial/current inventory are displayed as unavailable without being deleted. Mutable
 HTML, JavaScript, and CSS use `no-cache`, preventing a stale client from crossing a state-schema upgrade.
-The active-watch card exposes compatible live channel alternatives through the existing serialized
-runtime command flow; the browser owns only the accessible loading, empty, and selection presentation.
+The active watch leads Overview. Account recovery notices take precedence. An unknown progress
+value shows the minute target without a bar or percentage. An estimated finish requires known,
+current progress, an online channel and confirmed earning. The browser owns the disclosure for
+campaign drops and the compatible-channel picker. Closing the picker never submits a channel
+selection, and an in-flight search cannot reopen it. Channel selection still uses the serialized
+runtime command flow.
 The header carries the miner status pill and the global Start/Stop, refresh, and theme controls; the
 current view is mirrored in the URL hash so refresh, back, and bookmarks restore it. Estimated finish
 times and relative campaign end dates are browser-side presentation of serialized snapshot fields;
 the queue uses the server selection preview, not a second scheduler. When the event stream and polling both fail, an
-offline banner is shown over the last known state.
+offline banner is shown over the last known state. The watch panel hides the live label and
+finish estimate until a fresh state arrives. Initial state loading runs independently of sign-in
+method discovery. A failed first load offers an immediate retry alongside automatic recovery.
 
-Category priorities are an independent ordered editor on Campaigns. They reuse the existing
+The dashboard login viewer reveals the remote controls only after decoding an image for the
+current interactive session. Missing frames or an interrupted status connection hide the controls
+and release the image while polling continues. The countdown updates separately from the live
+status announcement. Escape moves focus from the remote image to the typing field, where Tab
+continues to the local controls. The Next field button sends Tab to the remote browser.
+
+Campaign search covers game, campaign, drop and reward names in loaded timed campaigns. A match
+inside a collapsed row displays the matching name. The browser filters and pages the current
+account's claim history locally in groups of 50. Failed refreshes label previously loaded records.
+Changing accounts or authentication state clears history filters, records and reward filter drafts.
+Settings shortcuts move focus within the page without changing its hash. Reward filter edits remain
+local until saved. A failed save leaves them available for correction or discard.
+
+Campaigns summarizes saved category priorities. **Manage order** opens the full priority editor
+on demand. It reuses the existing
 `selectedGamePriority` settings schema and priority mutation routes, so older saved settings need no
 migration. Exact names can be added without an inventory entry; matching is case-insensitive and
 does not track Twitch category renames by ID. New additions to a full 500-game list return HTTP 409
@@ -942,7 +967,7 @@ duplicate-command guard is released. Clearing the list requires a dialog confirm
 The responsive breakpoints are:
 
 - desktop: fixed left navigation and a wide content canvas;
-- tablet: compact navigation with two-column content;
+- tablet: compact labeled navigation with the watch panel above session totals on narrower screens;
 - mobile: compact header with the status pill and actions, an icon bottom navigation, and
   single-column cards.
 

@@ -8,14 +8,17 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function viewer(search = '') {
   const elements = new Map();
   const calls = [];
-  let status = {id:'',state:'idle'}, pendingStatus = null;
+  let status = {id:'',state:'idle'}, pendingStatus = null, decodeFailure = false;
   const element = id => {
     if (!elements.has(id)) elements.set(id,{handlers:{},value:'',clientWidth:1100,
-      addEventListener(event,handler) { this.handlers[event] = handler; },removeAttribute() {},getAttribute() { return null; }});
+      addEventListener(event,handler) { this.handlers[event] = handler; },
+      append() {}, setAttribute() {}, removeAttribute(key) { delete this[key]; },
+      async decode() { if (decodeFailure) throw Error('Synthetic decode failure'); }});
     return elements.get(id);
   };
+  Object.defineProperty(element('status'),'textContent',{get:() => element('stateMessage').textContent + element('stepTime').textContent});
   const context = vm.createContext({
-    document:{getElementById:element,querySelectorAll:() => []}, window:{location:{search},addEventListener() {}}, AbortSignal, setTimeout() {},
+    document:{getElementById:element,createElement:() => element('screen'),querySelectorAll:() => []}, window:{location:{search},addEventListener() {}}, AbortSignal, setTimeout() {},
     fetch:async (url,options) => {
       calls.push({url,body:options.body && JSON.parse(options.body)});
       const data = url.endsWith('/status') ? pendingStatus ? await pendingStatus : status
@@ -25,8 +28,27 @@ function viewer(search = '') {
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../../main/resources/web/browser-login.js'),'utf8') +
     '\nthis.driver = {poll,sendInput,start:()=>byId("start").handlers.click(),current:()=>({id:sessionId,state}),flush:()=>inputQueue};',context);
-  return {driver:context.driver,calls,element,status:value => { status = value; },pending:value => { pendingStatus = value; }};
+  return {driver:context.driver,calls,element,status:value => { status = value; },pending:value => { pendingStatus = value; },
+    failDecode:value => { decodeFailure = value; }};
 }
+
+test('viewer hides failed frames, rejects blind input, then recovers on a valid image', async () => {
+  const c = viewer(); await tick();
+  c.status({id:'first',state:'interactive'});
+  c.failDecode(true);
+  await c.driver.poll();
+  assert.equal(c.element('viewerControls').hidden,true);
+  assert.match(c.element('frameStatus').textContent,/Waiting for a new browser image/);
+  assert.equal(c.element('screen').src,undefined);
+  c.driver.sendInput({kind:'key',key:'Tab',shift:false}); await c.driver.flush();
+  assert.equal(c.calls.filter(x => x.url.endsWith('/input')).length,0);
+  c.failDecode(false);
+  await c.driver.poll();
+  assert.equal(c.element('viewerControls').hidden,false);
+  assert.equal(c.element('frameStatus').hidden,true);
+  c.driver.sendInput({kind:'key',key:'Tab',shift:false}); await c.driver.flush();
+  assert.equal(c.calls.filter(x => x.url.endsWith('/input')).length,1);
+});
 
 test('approval shows only the current user code and closes the specific viewer', async () => {
   const c = viewer('?activation'); await tick();

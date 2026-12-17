@@ -134,19 +134,21 @@ For Debian running inside Proxmox LXC, see the [LXC setup notes](./OPERATIONS.md
 The interface is a flat, Twitch-purple dashboard that keeps the important parts close:
 
 - **Header** shows the miner state on every page with Start/Stop, refresh, and theme controls.
-- **Overview** shows a compact signed-in account card with your Twitch username, account ID, and
-  sign-in method, plus session stats, the current Drop with progress and an estimated finish time,
-  every drop in the active campaign, recent activity, and the server-ranked **Up next** queue with
-  reward artwork and confirmed minutes toward the next drop.
-- **Campaigns** lets you search, filter, and sort active or upcoming campaigns, expand their drops and
-  rewards, check end dates, open account-link pages, and exclude campaigns. Campaign names link to
-  their Twitch campaign in a new tab, including in Now watching and Up next. Lists use 24-row pages.
+- **Overview** puts the current Drop, confirmed minutes, and estimated finish time first. When
+  Twitch hasn't confirmed earning, the estimate gives way to a progress message. Expand or collapse
+  **Campaign drops** to see all rewards. The account panel includes your username, ID, sign-in method
+  and session totals. Recent activity and the server-ranked **Up next** queue show what happened
+  and which rewards the miner will try next.
+- **Campaigns** lets you search by game, campaign, drop or reward name. Filter and sort campaigns,
+  expand their drops and rewards, check end dates, open account-link pages, and exclude campaigns.
+  Campaign names open Twitch in a new tab, including in Now watching and Up next. Lists use 24-row pages.
   **Open Reward Campaigns** appears in a compact panel beside the list on wide desktops and below it
   on smaller screens. Browse four reward campaigns per page, expand **Details** for descriptions and
   all reward names, or hide the panel contents. **Times earned** shows the number of grants Twitch
   reports for each reward group. These promotions are view-only. Complete any earning or redemption
   steps on Twitch.
-- **Game & category priorities** saves favorites even without a current campaign. Add an exact Twitch
+- **Game & category priorities** starts with a summary of your saved order. Select **Manage order**
+  to edit favorites even without a current campaign. Add an exact Twitch
   category name, reorder with arrows or a rank number, and keep its place when a new campaign returns.
   **All Twitch categories** searches Twitch on demand, including games without Drops campaigns or
   a connected account. Enter at least two characters and select **Search Twitch**, then **+ Add**.
@@ -154,20 +156,23 @@ The interface is a flat, Twitch-purple dashboard that keeps the important parts 
   available from Twitch through **Previous/Next**, 50 per page. Pages load only on request and are
   cached for five minutes. You can also search loaded/saved categories or narrow to active or linked
   campaigns.
-- **Activity** explains what the miner selected, refreshed, watched, or claimed, above the runtime log.
-- **Claim history** refreshes when the current account's records change. A pending entry waits for
+- **Activity** shows what the miner selected, refreshed, watched, or claimed. **Jump to log** takes
+  you straight to the runtime log.
+- **Claim history** refreshes when the current account's records change. Search by reward, game or
+  campaign and filter by **Confirmed** or **Pending**. A pending entry waits for
   fresh inventory. Damaged history pauses claims while independent watching can continue.
 - **Deadline-aware order** uses remaining eligible minutes and time to spare within your priority
   groups. It defaults to off. **Up next** shows the server's estimate, including prerequisite waits.
   It cannot predict channel availability or guarantee a reward.
 - **Operational alerts** is optional in Discord settings. It reports required sign-in, prolonged
   interruptions and recovery alongside existing confirmed reward notifications.
-- **Settings** controls timing, Auto Mode order, fallback behavior, and resets, and reports the
+- **Settings** has shortcuts to each section. Timing and switches save automatically. Use
+  **Save reward filters** or **Discard changes** for reward type and name edits. Settings reports the
   service version, uptime, and Twitch connection. Enable **Prefer channels I follow** to favor a
   followed stream when the available rewards match. The preference defaults to off.
-- **Switch channel** opens a compatible live-channel picker. The current channel keeps running until
-  you select an alternative. During this mining run, inventory refreshes keep your choice while the
-  same campaign stays selected and the channel still appears in the eligible results.
+- **Switch channel** opens a compatible live-channel picker. Choose **Close channels** or press
+  Escape in the picker to keep the current channel. During this mining run, inventory refreshes
+  keep your choice while the same campaign stays selected and the channel is still eligible.
 - Views are bookmarkable (`/#campaigns`), and an offline banner appears if the local host stops
   responding.
 
@@ -178,6 +183,7 @@ live-channel availability determines what can actually run.
 
 To explore without connecting Twitch, select **Explore with preview data** on the welcome screen
 or open `/?preview=active` on your instance. Preview controls do not change the miner.
+Select **Exit preview** to return to the dashboard.
 
 ## Good to know
 

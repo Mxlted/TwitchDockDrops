@@ -398,6 +398,48 @@ test('campaigns page renders at most 24 rows and clamps stale page positions', (
   assert.equal(c.ui.campaignPage, 0);
 });
 
+test('campaign search explains a matching drop or reward without treating it as markup', () => {
+  const c = client();
+  const data = c.previewState();
+  const drop = data.snapshot.campaigns[0].drops[0];
+  drop.rewards[0].name = 'New <img> trail';
+  c.ui.campaignSearch = '  NEW <IMG> ';
+  const result = c.renderCampaigns(data);
+  assert.match(result, /Reward · New &lt;img&gt; trail/);
+  assert.doesNotMatch(result, /<img>|Meadow Market/);
+  c.ui.campaignSearch = drop.name;
+  assert.match(c.renderCampaigns(data), /Drop · Iridescent Trail/);
+  c.ui.campaignFilter = 'excluded';
+  assert.match(c.renderCampaigns(data), /No campaigns match/);
+});
+
+test('history filters search the full account, clamp pages and reset with account changes', () => {
+  const c = client();
+  const data = c.previewState();
+  c.applyState(data);
+  c.ui.historyAccount = data.snapshot.account.userId;
+  c.ui.historyRecords = Array.from({length:51}, (_,i) => ({
+    game:'Game', reward:'Reward ' + i, campaign:'Autumn ' + i, state:i === 50 ? 'pending' : 'confirmed'
+  }));
+  const first = c.renderHistory(data);
+  assert.equal((first.match(/class="drop-item"/g) || []).length, 50);
+  assert.doesNotMatch(first, /Reward 50/);
+  c.ui.historyPage = 1;
+  assert.match(c.renderHistory(data), /Reward 50/);
+  c.ui.historyFilter = 'pending';
+  c.ui.historySearch = 'AUTUMN 50';
+  const filtered = c.renderHistory(data);
+  assert.match(filtered, /Reward 50/);
+  assert.doesNotMatch(filtered, /Reward 49/);
+  assert.equal(c.ui.historyPage, 0);
+  const other = c.previewState();
+  other.snapshot.account.userId = '999';
+  c.applyState(other);
+  assert.equal(c.ui.historyFilter, 'all');
+  assert.equal(c.ui.historySearch, '');
+  assert.doesNotMatch(c.renderHistory(other), /Reward 50|AUTUMN/);
+});
+
 test('queue uses only the server selection preview in its supplied order', () => {
   const c = client();
   const data = c.previewState();

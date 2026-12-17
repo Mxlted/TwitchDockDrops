@@ -3,6 +3,77 @@
 This file is the handoff checklist for the Docker/web edition. Keep it current when behavior or scope
 changes.
 
+## Web dashboard audit · 2026-12-17
+
+Based on `da04b0b`. The browser checks reproduced rejected timing and priority values that
+looked saved, an offline watch still showing an estimate, lost dialog focus during updates
+and inputs detached by every search keystroke. An interrupted login frame left a broken viewer.
+
+- [x] Restore the saved value after rejection or a canceled slider drag. Keep newer edits intact.
+- [x] Load state independently of login options, offer a retry and label the last known watch
+  without presenting an offline channel as live.
+- [x] Preserve native search and undo, restore dialog focus and add a keyboard skip link.
+  Announce changed miner status separately from the login countdown.
+- [x] Wait for a decoded browser frame before allowing input. Hide the remote controls on failure
+  and restore them on recovery. Provide a keyboard path out of the viewer.
+- [x] Improve control contrast, reduced motion, text wrapping and narrow search hints in both themes.
+
+Impeccable's source scan passed. Its rendered scans of ten states reported only the required
+flat Twitch-purple accent, four warnings at 390 px and five at 1440 px. No rule was silenced.
+Chromium passed 600 layout checks across 20 widths, long strings, increased spacing and a 16 px
+minimum text size. Synthetic touch drags at 390 and 820 px in both themes submitted one mocked
+save on completion and no additional save on cancellation.
+
+All 425 JVM tests passed on JDK 21 with Gradle 9.5.1. After the last narrow-screen text and
+focus adjustments, the rebuilt distribution matched all six changed web resources byte for byte.
+Node passed 90 tests and skipped two POSIX process-group checks on Windows. Syntax checks passed
+for all five changed scripts. The initial browser run found a test assumption that Undo groups all
+keystrokes. The revised test checks each browser undo step until all three searches return to empty.
+All 68 Playwright Chromium tests passed in both runs after that correction, including axe checks
+and a synthetic browser viewer on the disposable JVM. The final run used the rebuilt distribution.
+
+All 120 server copy paths and hashes matched. Both Compose configurations validated in the checkout
+and the copy. The Docker Linux engine was stopped. No containers or live services were started.
+Physical keyboard, screen reader, zoom and touch checks across desktop, tablet and phone in both
+themes remain open. Real sign-in through Finish sign-in, natural renewal, restart recovery, earning,
+failover, claiming and Discord delivery remain unverified.
+
+## Dashboard progress and navigation · 2026-12-17
+
+UI work based on `e075402`. At 390 × 844, the old Overview put the live reward below the
+first screen. The tablet sidebar hid the only visible content of the history button. Long
+messages and the preview header could also overflow the layout.
+
+- [x] Put live progress and channel controls first. Keep recovery notices prominent, preserve
+  unknown minutes and withhold the finish estimate unless current earning is confirmed.
+  Campaign drops can collapse. Closing the channel list leaves the active watch alone.
+- [x] Keep navigation labels on tablets, show a preview exit on phones and provide shortcuts
+  to settings sections and the runtime log. Separate the sign-in methods and their requirements.
+- [x] Show saved priority order before expanding the editor. Match campaign searches against
+  drops and rewards. Add account-local history search, status filters and 50-record pages.
+- [x] Mark unsaved reward filters, support discarding edits and retain drafts after save failures.
+  Keep filtering, navigation and disclosure state in the browser. No API or storage changes.
+
+Gradle 9.5.1 passed all 425 JVM tests and built the distribution on JDK 21.
+Node 24.21.0 passed 88 tests. Two POSIX process-group checks were skipped on Windows. All three
+changed scripts passed syntax checks. The npm shortcut lacked a Windows launcher in the local
+install. Running the installed Playwright 1.63.0 CLI directly passed all 52 Chromium tests,
+including axe scans, on the disposable JVM in both themes. The three changed browser resources
+matched the installed JAR byte for byte.
+
+An additional synthetic check covered 200 combinations of page, width (320–1920 px) and
+ordinary or long content without horizontal overflow. At 390, 820 and 1440 px in both themes,
+closing the picker before a mocked search returned issued no selection request. The offline
+banner cleared and the watch returned after reconnecting. The README screenshot uses preview data.
+
+All 120 upload paths and SHA-256 hashes matched. Base and browser-enabled Compose validation
+passed in the checkout and upload folder. Docker Desktop's Linux engine was stopped. No images
+were built and no containers or production services were started.
+
+Manual checks remain for desktop, tablet and phone in both themes, including keyboard focus,
+screen reader flow, zoom, touch and slider dragging. Real Twitch sign-in through Finish sign-in,
+natural renewal, restart recovery, earning, failover, claiming and Discord delivery remain unverified.
+
 ## Dashboard capture test cleanup · 2026-12-13
 
 One server build of `229ccc9` failed in the dashboard capture failure test with

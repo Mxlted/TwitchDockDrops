@@ -12,9 +12,10 @@
     <script src="/app.js" defer></script>
   </head>
   <body>
+    <a class="skip-link" href="#app">Skip to dashboard content</a>
     <div class="app-shell">
       <aside class="sidebar">
-        <a class="brand" href="/" aria-label="Twitch Dock Drops overview">
+        <a class="brand" href="/" data-view="overview" aria-label="Twitch Dock Drops overview">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 48 48" role="img">
               <path d="M24 6C17 14 11 20 11 29a13 13 0 0 0 26 0C37 20 31 14 24 6Z"></path>
@@ -37,7 +38,10 @@
             <span>Campaigns</span>
             <span class="nav-count" id="campaignCount">0</span>
           </button>
-          <button class="nav-item" type="button" data-view="history"><span aria-hidden="true">✓</span><span>Claim history</span></button>
+          <button class="nav-item" type="button" data-view="history">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M9 13l2 2 5-5"></path></svg>
+            <span>Claim history</span>
+          </button>
           <button class="nav-item" type="button" data-view="activity">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h3l2-6 4 12 2-6h5"></path></svg>
             <span>Activity</span>
@@ -59,8 +63,10 @@
       <main class="main-area">
         <header class="topbar">
           <div class="topbar-title">
-            <h1 id="pageTitle">Overview</h1>
-            <span class="preview-pill" id="previewPill" hidden>Preview data</span>
+            <h1 id="pageTitle" tabindex="-1">Overview</h1>
+            <a class="preview-pill" id="previewPill" href="/" aria-label="Exit preview and return to dashboard" hidden>Exit preview
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"></path></svg>
+            </a>
           </div>
           <div class="topbar-actions">
             <span class="miner-pill is-idle" id="minerPill" role="status" aria-live="polite" aria-atomic="true">
@@ -72,7 +78,7 @@
               <span class="icon-stop"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"></rect></svg></span>
               <span id="primaryActionLabel">Start miner</span>
             </button>
-            <button class="icon-button" id="refreshButton" type="button" data-action="refresh" aria-label="Refresh inventory" title="Refresh inventory">
+            <button class="icon-button" id="refreshButton" type="button" data-action="refresh" aria-label="Refresh inventory" title="Refresh inventory" disabled>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"></path><path d="M18.2 15a7 7 0 1 1-.3-6.4L20 12"></path></svg>
             </button>
             <button class="icon-button theme-button" id="themeButton" type="button" data-action="toggle-theme" aria-label="Use light mode" title="Use light mode">
@@ -87,7 +93,7 @@
           <span>The local host is not responding. Showing the last known state and retrying.</span>
         </div>
 
-        <section id="app" class="content" aria-busy="true">
+        <section id="app" class="content" aria-busy="true" tabindex="-1" aria-labelledby="pageTitle">
           <div class="loading-state">
             <span class="spinner" aria-hidden="true"></span>
             <p>Loading the miner state…</p>
@@ -105,7 +111,10 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-4l-3 4-3-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"></path><path d="M8 10h8M8 7h5"></path></svg>
         <span>Campaigns</span>
       </button>
-      <button type="button" data-view="history"><span aria-hidden="true">✓</span><span>History</span></button>
+      <button type="button" data-view="history">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M9 13l2 2 5-5"></path></svg>
+        <span>History</span>
+      </button>
       <button type="button" data-view="activity">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h3l2-6 4 12 2-6h5"></path></svg>
         <span>Activity</span>
@@ -120,7 +129,7 @@
       <form id="discordForm" method="dialog" autocomplete="off">
         <h2 id="discordTitle">Discord notifications</h2>
         <label for="discordUrl">Channel webhook URL</label>
-        <input id="discordUrl" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="300" required>
+        <input id="discordUrl" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="300" aria-describedby="discordError" required>
         <p id="discordError" role="alert"></p>
         <div class="dialog-actions">
           <button class="button button-quiet" type="button" data-action="discord-cancel">Cancel</button>
@@ -129,7 +138,7 @@
       </form>
     </dialog>
 
-    <dialog id="confirmDialog" class="confirm-dialog">
+    <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
       <form method="dialog">
         <div class="dialog-icon" aria-hidden="true">?</div>
         <h2 id="confirmTitle">Are you sure?</h2>
@@ -141,6 +150,6 @@
       </form>
     </dialog>
 
-    <div class="toast-region" id="toastRegion" aria-live="assertive" aria-atomic="true"></div>
+    <div class="toast-region" id="toastRegion" aria-live="polite" aria-relevant="additions"></div>
   </body>
 </html>

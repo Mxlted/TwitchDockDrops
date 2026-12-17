@@ -5,6 +5,9 @@ const ui = {
   campaignSearch: "",
   campaignSort: "priority",
   campaignPage: 0,
+  historyFilter: "all",
+  historySearch: "",
+  historyPage: 0,
   rewardPage: 0,
   rewardsExpanded: true,
   expandedRewards: new Set(),
@@ -19,7 +22,7 @@ const ui = {
   gameSearchError: "",
   gameSearchController: null,
   gameSearchRequestId: 0,
-  prioritiesExpanded: true,
+  prioritiesExpanded: false,
   preview: new URLSearchParams(window.location.search).has("preview"),
   connected: false,
   eventSource: null,
@@ -30,6 +33,7 @@ const ui = {
   theme: document.documentElement.dataset.theme === "light" ? "light" : "dark",
   channelPickerOpen: false,
   channelPickerLoading: false,
+  collapsedWatchId: null,
   loginOptionsOpen: false,
   dashboardLoginAvailable: false,
   expandedCampaigns: new Set(),
@@ -64,20 +68,25 @@ document.addEventListener("input", handleInput);
 document.addEventListener("change", handleChange);
 document.addEventListener("submit", handleSubmit);
 document.addEventListener("pointerdown", event => {
-  if (event.target.dataset?.settingRange) ui.rangePointer = event.pointerId;
+  if (event.target.dataset?.settingRange) {
+    ui.rangePointer = event.pointerId;
+    ui.rangeInput = event.target;
+  }
 });
 function endRangeInteraction(event) {
   if (ui.rangePointer == null || (event.type !== "blur" && event.pointerId !== ui.rangePointer)) return;
+  const input = ui.rangeInput;
+  ui.rangeInput = null;
   ui.rangePointer = null;
+  if (event.type !== "pointerup" && app.contains(input)) restoreTiming(input);
   // Let the native change event save the final value before any deferred replacement.
   if (ui.view === "settings") window.setTimeout(render, 0);
 }
-for (const event of ["pointerup", "pointercancel", "blur"]) window.addEventListener(event, endRangeInteraction);
+for (const event of ["pointerup", "pointercancel", "lostpointercapture", "blur"]) window.addEventListener(event, endRangeInteraction);
 window.addEventListener("hashchange", () => {
   const view = viewFromHash();
   if (view === ui.view) return;
-  ui.view = view;
-  render();
+  showView(view, false);
 });
 
 function viewFromHash() {
@@ -85,14 +94,17 @@ function viewFromHash() {
   return Object.hasOwn(titleByView, requested) ? requested : "overview";
 }
 
-function showView(view) {
+function showView(view, push = true) {
+  if (view !== "overview") ui.loginOptionsOpen = false;
   ui.view = view;
   const hash = view === "overview" ? "" : `#${view}`;
-  if (window.location.hash !== hash) {
+  if (push && window.location.hash !== hash) {
     // Keep the URL in step with the view so refresh, back, and bookmarks land on the same page.
     window.history.pushState(null, "", `${window.location.pathname}${window.location.search}${hash}`);
   }
   render();
+  if (push) window.scrollTo({top: 0, behavior: "auto"});
+  pageTitle.focus({preventScroll: true});
 }
 
 async function boot() {
@@ -112,9 +124,20 @@ async function boot() {
     return;
   }
 
-  try { ui.dashboardLoginAvailable = (await (await fetch('/api/auth/options')).json()).dashboard === true; } catch {}
+  // A slow optional browser service must not delay the miner status or controls.
+  loadLoginOptions();
   await loadState();
   connectEvents();
+}
+
+async function loadLoginOptions() {
+  try {
+    const response = await fetch("/api/auth/options", {signal: AbortSignal.timeout(10000)});
+    if (response.ok && (await response.json()).dashboard === true) {
+      ui.dashboardLoginAvailable = true;
+      if (ui.view === "overview") render();
+    }
+  } catch { /* The code and helper methods remain available. */ }
 }
 
 function startPolling() {
@@ -145,12 +168,19 @@ function applyState(data, reconnected = !ui.connected) {
     ui.historyRequested = ui.historyLoaded = null;
     ui.historyRevision = ui.historyIssue = undefined;
     ui.rangePointer = null;
+    ui.rangeInput = null;
     ui.historyRequest = null;
     ui.historyAccount = null;
     ui.historyRecords = [];
+    ui.historySearch = "";
+    ui.historyFilter = "all";
+    ui.historyPage = 0;
     ui.historyError = null;
     ui.historyLoading = false;
+    ui.loginOptionsOpen = false;
     ui.channelPickerOpen = false;
+    ui.collapsedWatchId = null;
+    ui.rewardNameDraft = ui.rewardTypeDraft = null;
     ui.expandedCampaigns.clear();
     ui.expandedRewards.clear();
   } else if (reconnected && ui.historyError && !ui.historyRequest) {
@@ -175,9 +205,11 @@ async function loadState(replace = false) {
   } catch (error) {
     if (ui.stateRequest !== request) return;
     ui.connected = false;
-    renderConnection();
-    if (!ui.data) {
-      app.innerHTML = renderUnavailable(error.message);
+    if (ui.data) {
+      render();
+    } else {
+      renderConnection();
+      app.innerHTML = renderUnavailable();
       app.setAttribute("aria-busy", "false");
     }
   } finally {
@@ -226,8 +258,8 @@ function render() {
       return;
     }
   }
-  pageTitle.textContent = titleByView[ui.view];
-  campaignCount.textContent = String(ui.data.snapshot.campaigns.length);
+  setText(pageTitle, titleByView[ui.view]);
+  setText(campaignCount, String(snapshot.campaigns.length));
   document.querySelectorAll(".primary-nav [data-view], .mobile-nav [data-view]").forEach((button) => {
     const isActive = button.dataset.view === ui.view;
     button.classList.toggle("is-active", isActive);
@@ -264,8 +296,10 @@ function render() {
   if (!viewChanged && ui.view === "settings" && ui.rangePointer != null) return;
   ui.renderedHealth = health;
   const focusKey = focused?.dataset.settingRange ? `[data-setting-range="${CSS.escape(focused.dataset.settingRange)}"]` :
-    focused?.id ? `#${CSS.escape(focused.id)}` : focused?.dataset.action
-    ? ["action", "game", "offset", "id", "filter", "key"].filter((key) => focused.dataset[key] !== undefined)
+    focused?.id ? `#${CSS.escape(focused.id)}` :
+    focused?.matches("a[href]") ? `a[href="${CSS.escape(focused.getAttribute("href"))}"]${focused.className ? `[class="${CSS.escape(focused.className)}"]` : ""}` :
+    focused?.dataset.action || focused?.dataset.view
+    ? ["action", "view", "game", "offset", "id", "filter", "key"].filter((key) => focused.dataset[key] !== undefined)
       .map((key) => `[data-${key}="${CSS.escape(focused.dataset[key])}"]`).join("") : null;
   const selection = focused && typeof focused.selectionStart === "number"
     ? [focused.selectionStart, focused.selectionEnd] : null;
@@ -281,11 +315,9 @@ function render() {
     const restored = focusKey ? app.querySelector(focusKey) : null;
     restored?.focus({ preventScroll: true });
     if (restored && draftValue !== null && restored.dataset.priorityGame === focused.dataset.priorityGame) restored.value = draftValue;
-    if (restored?.dataset.settingRange && draftValue !== null) {
-      const output = document.querySelector(`#${restored.dataset.settingRange}Output`);
-      if (output) output.textContent = `${draftValue} ${restored.dataset.unit}`;
-    }
+    if (restored?.dataset.settingRange && draftValue !== null) updateTimingLabel(restored);
     if (selection && restored?.setSelectionRange) restored.setSelectionRange(...selection);
+    if (restored?.matches("textarea")) restored.scrollTop = focused.scrollTop;
     const list = app.querySelector(".priority-list");
     if (list) list.scrollTop = priorityScroll;
     const results = app.querySelector(".game-results");
@@ -298,6 +330,11 @@ function render() {
   const logBody = document.querySelector("#logBody");
   if (logBody) logBody.scrollTop = logPosition ?? logBody.scrollHeight;
   if (!viewChanged && documentScroll != null) document.scrollingElement.scrollTop = documentScroll;
+}
+
+// Replacing identical text in live regions repeats announcements on every poll.
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
 }
 
 function renderTopbar() {
@@ -313,7 +350,7 @@ function renderTopbar() {
     tone = "is-waiting";
     label = authenticated ? "Mining requested" : "Waiting for Twitch";
   } else if (authenticated && active) {
-    tone = "is-live";
+    tone = snapshot.currentChannel ? "is-live" : "is-waiting";
     label = snapshot.currentChannel ? `Watching @${snapshot.currentChannel.name}` : "Looking for a channel";
   } else if (authenticated) {
     label = "Miner stopped";
@@ -321,14 +358,17 @@ function renderTopbar() {
     tone = "is-waiting";
     label = "Waiting for Twitch";
   }
-  minerPill.className = `miner-pill ${tone}`;
-  minerPillLabel.textContent = label;
+  if (ui.preview || ui.connected) {
+    minerPill.className = `miner-pill ${tone}`;
+    setText(minerPillLabel, label);
+    minerPill.title = label;
+  }
 
   primaryAction.hidden = !authenticated && !active;
   primaryAction.dataset.action = active ? "stop" : "start";
   primaryAction.className = `button topbar-primary ${active ? "button-danger is-stop" : "button-primary"}`;
   const actionLabel = active ? "Stop miner" : "Start miner";
-  primaryActionLabel.textContent = actionLabel;
+  setText(primaryActionLabel, actionLabel);
   // The text label is hidden on narrow screens, so the accessible name must not depend on it.
   primaryAction.setAttribute("aria-label", actionLabel);
   primaryAction.title = actionLabel;
@@ -337,12 +377,13 @@ function renderTopbar() {
 
 function renderConnection() {
   const online = ui.preview || ui.connected;
-  serviceStatus.textContent = ui.preview ? "Preview only" : ui.connected ? "Connected" : "Reconnecting";
+  setText(serviceStatus, ui.preview ? "Preview only" : ui.connected ? "Connected" : "Reconnecting");
   serviceDot.className = `service-dot ${online ? "is-online" : "is-offline"}`;
   offlineBanner.hidden = online || !ui.data;
-  if (!online && ui.data) {
+  if (!online) {
     minerPill.className = "miner-pill is-offline";
-    minerPillLabel.textContent = "Reconnecting";
+    setText(minerPillLabel, "Reconnecting");
+    minerPill.title = "Reconnecting";
   }
 }
 
@@ -382,46 +423,63 @@ function renderOverview(data) {
       drop.canClaim && !drop.claimed && !drop.stale && !drop.awaitingAccountLink && !drop.blockedReason).length),
     0,
   );
-  const activeDrop = snapshot.activeDrop;
+  const {activeCampaign, activeDrop} = snapshot;
+  const needsAttention = account.reconnectRequired || account.browserRenewal?.message;
+  const identity = renderAccountOverview(account, true, snapshot.sessionHealth);
+  const expanded = activeCampaign && ui.collapsedWatchId !== activeCampaign.id;
   return `
     <div class="page-stack">
       ${snapshot.error && snapshot.error !== account.browserRenewal?.message ? renderError(snapshot.error) : ""}
-      ${renderAccountOverview(account, true, snapshot.sessionHealth)}
+      ${needsAttention ? identity : ""}
       ${snapshot.claimIssue ? renderError(snapshot.claimIssue) : ""}
       ${snapshot.inventoryStatus && !snapshot.inventoryComplete ? '<p class="field-hint" role="status">Inventory incomplete. Older rewards are shown for reference.</p>' : ""}
-      <div class="stat-grid">
-        ${renderStat("Claimed this session", snapshot.dropsClaimedThisSession, "drops claimed by the miner", "twitch", dropletIcon())}
-        ${renderStat("Active campaigns", snapshot.activeCampaignCount, `${campaigns.length} loaded ${snapshot.inventorySource === "twitch_public_catalog" ? "from Twitch + public catalog" : "from Twitch"}`, "sky", bloomIcon())}
-        ${renderStat("Ready to claim", claimable, snapshot.claimIssue ? "claims paused" : claimable ? "awaiting confirmation" : "nothing waiting right now", "peach", giftIcon())}
-        ${renderStat("Current drop", activeDrop ? (activeDrop.progressKnown === false ? "Unknown" : `${percent(activeDrop.progress)}%`) : "—", activeDrop ? progressEstimate(activeDrop, snapshot.progressStatus) : "no drop in progress", "mint", clockIcon())}
-      </div>
-      <div class="grid-two">
-        <section class="soft-card section-card">
-          <div class="section-head">
-            <div><h2>Now watching</h2><p>${esc(snapshot.currentTask || (snapshot.miningActive ? "Miner active" : "Miner stopped"))}</p></div>
-            <span class="head-meta">Updated ${esc(formatTime(snapshot.lastUpdate))}</span>
-          </div>
-          ${snapshot.progressStatusDetail ? `<p class="field-hint" role="status">${esc(snapshot.progressStatusDetail)}</p>` : ""}
-          ${snapshot.activeCampaign && activeDrop
-            ? renderWatchCard(snapshot.activeCampaign, activeDrop, snapshot.currentChannel, snapshot.channels, snapshot.channelSearchInProgress, snapshot.progressStatus)
-              + `<div class="watch-drops"><p class="watch-drops-title">Drops in ${esc(snapshot.activeCampaign.name)}</p>${renderDropList(snapshot.activeCampaign, "activeCampaignDrops")}</div>`
-            : renderEmptyWatch(snapshot)}
-        </section>
-        <section class="soft-card section-card">
-          <div class="section-head">
-            <div><h2>Recent activity</h2><p>The latest miner milestones.</p></div>
-            <button class="tiny-button" data-view="activity" type="button">See all</button>
-          </div>
-          ${renderTimeline(snapshot.activity.slice(-6).reverse(), true)}
-        </section>
-      </div>
-      <section class="soft-card section-card">
-        <div class="section-head">
-          <div><h2>Up next</h2><p>Eligible work in your saved order. The miner checks live channels before switching.</p></div>
-          <button class="tiny-button" data-view="campaigns" type="button">Manage campaigns</button>
+      <div class="overview-layout">
+        <div class="page-stack">
+          <section class="soft-card section-card watch-panel" aria-labelledby="watchHeading">
+            <div class="section-head">
+              <h2 id="watchHeading">${ui.preview || ui.connected ? "Now watching" : "Last known progress"}</h2>
+              <span class="head-meta">Updated ${esc(formatTime(snapshot.lastUpdate))}</span>
+            </div>
+            ${snapshot.progressStatusDetail ? `<p class="watch-notice" role="status">${esc(snapshot.progressStatusDetail)}</p>` : ""}
+            ${activeCampaign && activeDrop
+              ? renderWatchCard(activeCampaign, activeDrop, snapshot.currentChannel, snapshot.channels, snapshot.channelSearchInProgress, snapshot.progressStatus)
+                + `<div class="watch-drops">
+                  <button class="disclosure" type="button" data-action="toggle-watch-drops" aria-expanded="${expanded}" aria-controls="activeCampaignDrops">
+                    Campaign drops <span>${esc(activeCampaign.claimedDrops)} of ${esc(activeCampaign.totalDrops)} claimed</span>${chevronIcon()}
+                  </button>
+                  <div id="activeCampaignDrops" ${expanded ? "" : "hidden"}>${expanded ? renderDropList(activeCampaign, "watchDropList") : ""}</div>
+                </div>`
+              : renderEmptyWatch(snapshot)}
+            ${snapshot.currentTask ? `<p class="watch-task">${esc(snapshot.currentTask)}</p>` : ""}
+          </section>
+          <section class="soft-card section-card queue-panel" aria-labelledby="queueHeading">
+            <div class="section-head">
+              <h2 id="queueHeading">Up next</h2>
+              <button class="tiny-button" data-view="campaigns" type="button">Manage campaigns</button>
+            </div>
+            <p class="field-hint">In priority order. The miner checks for live channels before switching.</p>
+            ${renderQueue(snapshot, data.settings.allowedRewardTypes)}
+          </section>
         </div>
-        ${renderQueue(snapshot, data.settings.allowedRewardTypes)}
-      </section>
+        <div class="page-stack">
+          <div class="soft-card session-panel">
+            ${needsAttention ? "" : identity}
+            <dl class="session-stats" aria-label="Session totals">
+              ${renderStat("Claimed this session", snapshot.dropsClaimedThisSession, dropletIcon(), "history")}
+              ${renderStat("Active campaigns", snapshot.activeCampaignCount, bloomIcon(), "campaigns")}
+              ${renderStat("Ready to claim", claimable, giftIcon())}
+            </dl>
+            <p class="field-hint">${campaigns.length} loaded ${snapshot.inventorySource === "twitch_public_catalog" ? "from Twitch and the public catalog" : "from Twitch"}.${snapshot.claimIssue ? " Claims paused." : claimable ? " Awaiting confirmation." : ""}</p>
+          </div>
+          <section class="soft-card section-card activity-panel" aria-labelledby="recentHeading">
+            <div class="section-head">
+              <h2 id="recentHeading">Recent activity</h2>
+              <button class="tiny-button" data-view="activity" type="button">See all</button>
+            </div>
+            ${renderTimeline(snapshot.activity.slice(-6).reverse(), true)}
+          </section>
+        </div>
+      </div>
     </div>`;
 }
 
@@ -433,13 +491,18 @@ function renderAccountOverview(account, showSettings = true, health) {
   const details = [account.userId ? `ID ${account.userId}` : "Username unavailable",
     account.method === "android_tv" ? "Experimental Android TV" : account.method === "browser" ? "Browser sign-in" : account.method === "device" ? "Device sign-in" : null]
     .filter(Boolean).join(" · ");
-  return `<section class="soft-card account-overview" aria-label="Signed-in Twitch account">
+  return `<section class="account-overview" aria-label="Signed-in Twitch account">
     <span class="account-avatar" aria-hidden="true">${esc(initials)}</span>
-    <div class="account-identity"><p>${ui.preview ? "Preview account" : account.browserRenewal?.proofExpired ? "Saved Twitch account" : "Signed in to Twitch"}</p>
-      <h2>${esc(identity)}</h2><p>${esc(details)}</p>${account.capabilities?.renewal === "refresh_token" ? `<p>${esc(account.statusText)}</p>` : ""}
-      ${showSettings && health ? `<p>${esc(renewalLabel(health.renewalMode))}${health.validationIssue ? " · OAuth check pending" : health.renewing ? " · Renewing" : ""}</p>` : ""}
-      ${account.browserRenewal?.message ? `<p role="status">${esc(account.browserRenewal.message)}${account.browserRenewal.retryAt ? ` Next attempt at ${esc(formatTime(account.browserRenewal.retryAt))}.` : ""}</p>` : ""}</div>
+    <div class="account-identity"><h2>${esc(identity)}</h2>
+      <p>${ui.preview ? "Preview account" : account.browserRenewal?.proofExpired ? "Saved Twitch account" : "Signed in to Twitch"}</p>
+    </div>
     ${showSettings ? accountOverviewAction(account) : ""}
+    <div class="account-details">
+      <p>${esc(details)}</p>
+      ${account.capabilities?.renewal === "refresh_token" ? `<p>${esc(account.statusText)}</p>` : ""}
+      ${showSettings && health ? `<p>${esc(renewalLabel(health.renewalMode))}${health.validationIssue ? " · OAuth check pending" : health.renewing ? " · Renewing" : ""}</p>` : ""}
+      ${account.browserRenewal?.message ? `<p class="watch-notice" role="status">${esc(account.browserRenewal.message)}${account.browserRenewal.retryAt ? ` Next attempt at ${esc(formatTime(account.browserRenewal.retryAt))}.` : ""}</p>` : ""}
+    </div>
   </section>`;
 }
 
@@ -453,9 +516,8 @@ function renderWelcomeHero() {
   return `
     <section class="hero">
       <div class="hero-copy">
-        <p class="hero-kicker">Container ready</p>
         <h2>Connect Twitch to <em>start farming.</em></h2>
-        <p>Sign in through the dashboard, a desktop helper, or an experimental TV activation code. Your verified session stays encrypted on this server.</p>
+        <p>Choose a dashboard login, a desktop helper or an experimental TV code. Your verified session stays encrypted on this server.</p>
         <div class="hero-actions">
           <button class="button button-primary" data-action="connect" type="button">${linkIcon()} Connect Twitch</button>
           <a class="button button-quiet" href="/?preview=active">Explore with preview data</a>
@@ -473,21 +535,40 @@ function renderWelcomeHero() {
 }
 
 function renderLoginOptions() {
-  return `<section class="hero"><div class="hero-copy">
-    <p class="hero-kicker">Twitch sign-in</p><h2>Choose how to <em>connect.</em></h2>
-    <h3>In this dashboard</h3>
-    <p>Sign in to Twitch in Docker for full web access. Chromium handles sign-in and automatic renewal.</p>
-    ${ui.dashboardLoginAvailable ? '<a class="button button-primary" href="/browser-login.html">Open dashboard login</a>' : '<p class="field-hint">Enable the browser service on the Docker host.</p><p><code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code></p>'}
-    <h3>Sign in with a code</h3>
-    <p>Approve a one-time Twitch code${ui.dashboardLoginAvailable ? " in the Docker browser or" : ""} on another device. The server renews the login after a restart using an encrypted refresh token.</p>
-    <p class="field-hint">This uses experimental Android TV access and public campaign discovery. Earning and unattended renewal still need live verification.</p>
-    <button class="button button-quiet" data-action="connect-tv" type="button">Get a TV sign-in code</button>
-    <h3>On your desktop</h3>
-    <p>Use Chrome, Edge, or Chromium in a separate temporary profile. Requires Node.js 22.4 or newer and the helper running on your computer.</p>
-    <div class="hero-actions"><button class="button button-quiet" data-action="connect-helper" type="button">Use desktop helper</button><button class="button button-quiet" data-action="close-login-options" type="button">Back</button></div>
-  </div><aside class="hero-aside"><p class="hero-aside-title">Your session</p>
-    <ol class="step-list">${renderStep(1,'Sign in on Twitch','Complete password, email, or two-factor verification in the selected browser.')}${renderStep(2,'Verify Drops access','The miner checks your account and Drops access before saving the session.')}${renderStep(3,'Keep renewal available','Settings shows whether Docker renewal supports restarts or needs a new sign-in afterward. Desktop-helper logins need the helper reconnected after a server restart.')}</ol>
-  </aside></section>`;
+  return `<section class="hero login-options">
+    <div class="hero-copy">
+      <div class="section-head">
+        <h2 id="loginHeading" tabindex="-1">Choose how to connect</h2>
+        ${ui.loginOptionsOpen ? '<button class="tiny-button" data-action="close-login-options" type="button">Back</button>' : ""}
+      </div>
+      <div class="login-method">
+        <h3>In this dashboard</h3>
+        <p>Sign in to Twitch in Docker for full web access. Chromium handles sign-in and automatic renewal.</p>
+        ${ui.dashboardLoginAvailable ? '<a class="button button-primary" href="/browser-login.html">Open dashboard login</a>' : `
+          <p class="field-hint">Enable the browser service on the Docker host to use dashboard login.</p>
+          <code>docker compose -f compose.yaml -f compose.browser.yaml up --build -d</code>`}
+      </div>
+      <div class="login-method">
+        <h3>Sign in with a code</h3>
+        <p>Approve a one-time Twitch code${ui.dashboardLoginAvailable ? " in the Docker browser or" : ""} on another device. The server can renew your login after a restart using an encrypted refresh token.</p>
+        <p class="field-hint">This uses experimental Android TV access and public campaign discovery. Earning and unattended renewal still need live verification.</p>
+        <button class="button button-quiet" data-action="connect-tv" type="button">Get a TV sign-in code</button>
+      </div>
+      <div class="login-method">
+        <h3>On your desktop</h3>
+        <p>Use Chrome, Edge or Chromium in a temporary profile. Keep the helper running on your computer. Requires Node.js 22.4 or newer.</p>
+        <button class="button button-quiet" data-action="connect-helper" type="button">Use desktop helper</button>
+      </div>
+    </div>
+    <aside class="hero-aside">
+      <p class="hero-aside-title">Your session</p>
+      <ol class="step-list">
+        ${renderStep(1, "Sign in on Twitch", "Complete password, email or two-factor verification in the selected browser.")}
+        ${renderStep(2, "Verify Drops access", "The miner checks your account and Drops access before saving the session.")}
+        ${renderStep(3, "Check renewal in Settings", "Session health shows whether Docker can renew after a restart. Reconnect the desktop helper after a server restart.")}
+      </ol>
+    </aside>
+  </section>`;
 }
 
 function renderStep(index, title, detail) {
@@ -495,9 +576,8 @@ function renderStep(index, title, detail) {
 }
 
 function renderTvRetryHero(account) {
-  return `<section class="hero"><div class="hero-copy"><p class="hero-kicker">Experimental Android TV</p>
-    <h2>Reconnect <em>Twitch.</em></h2><p>${esc(account.statusText || "Request a fresh TV code to continue.")}</p>
-    <p>TV renews using an encrypted refresh token and does not need the browser service. Real-account earning and renewal remain experimental.</p>
+  return `<section class="hero"><div class="hero-copy"><h2>Reconnect <em>Twitch.</em></h2><p>${esc(account.statusText || "Request a fresh TV code to continue.")}</p>
+    <p>Experimental Android TV sign-in renews using an encrypted refresh token and does not need the browser service. Real-account earning and renewal remain experimental.</p>
     <div class="hero-actions"><button class="button button-primary" data-action="replace-code" type="button">Request a new TV code</button>
     <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></div></section>`;
 }
@@ -508,7 +588,6 @@ function renderLoginCodeHero(account) {
   return `
     <section class="hero">
       <div class="hero-copy">
-        <p class="hero-kicker">Action needed</p>
         <h2>Approve this <em>device code.</em></h2>
         <p>${dockerApproval ? "Open the approval browser to enter this code in Docker. It uses Firefox first, with Chromium available if Firefox cannot start." : "Open Twitch activation and enter the code shown here."} This page updates when Twitch confirms your approval.</p>
         <div class="hero-actions">
@@ -532,7 +611,6 @@ function renderLoginCodeHero(account) {
 function renderBrowserLoginHero(account) {
   return `<section class="hero">
     <div class="hero-copy">
-      <p class="hero-kicker">Browser sign-in</p>
       <h2>Pair your <em>login helper.</em></h2>
       <p>On your desktop, download the helper and run <code>node login-helper.mjs</code> with <a href="https://nodejs.org/en/download" target="_blank" rel="noopener noreferrer">Node.js 22.4 or newer</a>. Enter this dashboard’s address and the pairing code. Sign in to Twitch in the new browser, then close that browser’s windows.</p>
       <p>Keep the helper running for renewal. Your everyday browser profile is untouched.</p>
@@ -554,29 +632,29 @@ function renderBrowserLoginHero(account) {
 
 function renderLoginPreparingHero(account = {}) {
   if (account.method === "android_tv" && account.state === "renewing") return `<section class="hero"><div class="hero-copy">
-    <p class="hero-kicker">Experimental Android TV</p><h2>Renewing your <em>TV sign-in.</em></h2>
-    <p role="status">${esc(account.statusText)}.</p><p>The server will reload your inventory once Twitch confirms the renewed session.</p>
+    <h2>Renewing your <em>TV sign-in.</em></h2>
+    <p role="status">${esc(account.statusText)}.</p><p>The server will reload your inventory when Twitch renews this experimental TV session.</p>
     <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></section>`;
   if (account.method === "android_tv" && account.state === "verifying") return `<section class="hero"><div class="hero-copy">
-    <p class="hero-kicker">Experimental Android TV</p><h2>Twitch approved <em>your code.</em></h2>
-    <p role="status">${esc(account.statusText)}.${account.verificationExpiresAt ? ` Verification ends by ${esc(formatTime(account.verificationExpiresAt))}.` : ""}</p><p>Your session will be saved once Twitch confirms your account and Drops inventory. You can close the activation tab.</p>
+    <h2>Twitch approved <em>your code.</em></h2>
+    <p role="status">${esc(account.statusText)}.${account.verificationExpiresAt ? ` Verification ends by ${esc(formatTime(account.verificationExpiresAt))}.` : ""}</p><p>Your experimental TV session will be saved once Twitch confirms your account and Drops inventory. You can close the activation tab.</p>
     <button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div></section>`;
   if (account.method === "android_tv") return `<section class="hero" aria-busy="true"><div class="hero-copy">
-    <p class="hero-kicker">Experimental Android TV</p><h2>Connecting <em>Twitch.</em></h2>
+    <h2>Connecting <em>Twitch.</em></h2>
     <p>${esc(account.statusText || "Preparing a TV activation code")}. Account inventory must validate before this session is saved.</p>
-    <p>TV renewal needs no browser service. Public discovery coverage is separate from account access and earning.</p>
+    <p>Experimental TV renewal needs no browser service. Public discovery coverage is separate from account access and earning.</p>
     <div class="hero-actions"><button class="button button-quiet" data-action="replace-code" type="button">Request a new TV code</button><button class="button button-quiet" data-action="connect" type="button">Use browser login</button></div>
     </div></section>`;
   if (account.method === "dashboard") return `<section class="hero"><div class="hero-copy">
-    <p class="hero-kicker">Dashboard sign-in</p><h2>Continue in the <em>login browser.</em></h2>
+    <h2>Continue in the <em>login browser.</em></h2>
     <p>Complete Twitch verification in the Docker browser, then select Finish sign-in. No desktop helper is needed.</p>
     <div class="hero-actions"><a class="button button-primary" href="/browser-login.html">Open login browser</a><button class="button button-quiet" data-action="connect" type="button">Other login options</button></div>
     </div><aside class="hero-aside"><p>The login page shows browser startup, verification, and any errors. Your session is saved only after the miner verifies Drops access.</p></aside></section>`;
   if (account.method === "browser" && account.state === "loginrequired" && !account.oauthCode) return `<section class="hero"><div class="hero-copy">
-    <p class="hero-kicker">Desktop helper paired</p><h2>Finish signing in on your desktop.</h2>
-    <p>Close the Twitch browser when you’re signed in. Keep the helper running while it verifies access.</p></div></section>`;
+    <h2>Finish signing in on your desktop.</h2>
+    <p>Your helper is paired. Close the Twitch browser when you’re signed in. Keep the helper running while it verifies access.</p></div></section>`;
   if (account.method === "browser") return `<section class="hero" aria-busy="true">
-    <div class="hero-copy"><p class="hero-kicker">Browser sign-in</p><h2>Verifying your <em>Twitch session.</em></h2>
+    <div class="hero-copy"><h2>Verifying your <em>Twitch session.</em></h2>
       <p>The server is checking your account and Drops access. Keep your selected login browser service or helper running.</p>
       <div class="hero-actions"><button class="button button-quiet" data-action="connect" type="button">Restart pairing</button></div>
     </div><aside class="hero-aside"><div class="spinner-block"><span class="spinner" aria-hidden="true"></span><span>Verifying with Twitch…</span></div></aside>
@@ -584,7 +662,6 @@ function renderLoginPreparingHero(account = {}) {
   return `
     <section class="hero" aria-busy="true">
       <div class="hero-copy">
-        <p class="hero-kicker">Contacting Twitch</p>
         <h2>Preparing your <em>device code.</em></h2>
         <p>The local miner is asking Twitch for a one-time activation code. You can leave this page open.</p>
         <div class="hero-actions">
@@ -599,49 +676,54 @@ function renderLoginPreparingHero(account = {}) {
 }
 
 function progressEstimate(drop, status) {
+  if (!ui.preview && !ui.connected) return "Offline · Waiting for an update";
   if (drop.progressKnown === false) return "Awaiting Twitch progress";
-  if (status && status !== "confirmed") return "Last confirmed progress; earning not confirmed";
-  return `${drop.remainingMinutes}m left · done ${formatEta(drop.remainingMinutes)}`;
+  if (status !== "confirmed" || drop.stale) return "Last confirmed progress; earning not confirmed";
+  return `${drop.remainingMinutes}m left · Est. finish ${formatEta(drop.remainingMinutes)}`;
 }
 
 function renderWatchCard(campaign, drop, channel, channels = [], channelSearchInProgress = false, progressStatus) {
-  const progress = drop.progressKnown === false ? 0 : percent(drop.progress);
+  const known = drop.progressKnown !== false;
+  const progress = percent(drop.progress);
   const campaignUrl = safeTwitchUrl(campaign.campaignUrl);
   const channelUrl = channel ? twitchChannelUrl(channel.login || channel.name) : null;
   const dropName = campaignUrl
-    ? `<a class="active-drop-link" href="${attr(campaignUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${attr(drop.name)} drop campaign on Twitch">${esc(drop.name)}<span class="external-mark" aria-hidden="true">↗</span></a>`
+    ? `<a class="active-drop-link" href="${attr(campaignUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${attr(drop.name)} drop campaign on Twitch">${esc(drop.name)}${externalIcon()}</a>`
     : esc(drop.name);
-  const channelChip = channel
-    ? channelUrl
-      ? `<a class="soft-chip is-link" href="${attr(channelUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${attr(channel.name)} on Twitch">@${esc(channel.name)}<span class="external-mark" aria-hidden="true">↗</span></a>`
-      : `<span class="soft-chip">@${esc(channel.name)}</span>`
-    : "";
-  const viewersChip = channel && channel.viewers != null ? `<span class="soft-chip">${esc(formatViewers(channel.viewers))} viewers</span>` : "";
   const searching = channelSearchInProgress || ui.channelPickerLoading;
-  const showChannelPicker = ui.channelPickerOpen || channelSearchInProgress;
   const alternatives = channels.filter((candidate) =>
     candidate && Number.isSafeInteger(candidate.id) && candidate.id > 0 && candidate.online &&
     candidate.dropsEnabled && (!channel || candidate.id !== channel.id),
   );
-  const dropPosition = campaign.totalDrops > 1 ? ` · ${campaign.claimedDrops + 1} of ${campaign.totalDrops} drops` : "";
   return `
     <div class="watch-card">
       ${renderArt(campaign)}
       <div class="watch-meta">
-        <div class="campaign-tags">
-          <span class="status-chip is-live">Live</span>
-          ${channelChip}
-          ${viewersChip}
+        <div class="watch-title">
+          <h3>${dropName}</h3>
+          ${known ? `<strong class="watch-percent">${progress}%</strong>` : ""}
         </div>
-        <h3>${dropName}</h3>
-        <p>${esc(campaign.gameName)} · ${renderCampaignLink(campaign)}${dropPosition}</p>
-        <progress class="progress-track" max="100" ${drop.progressKnown === false ? "" : `value="${progress}"`} aria-label="${drop.progressKnown === false ? "Progress unknown" : `${progress}% watched`}"></progress>
-        <div class="progress-line"><span>${drop.progressKnown === false ? "Unknown" : drop.currentMinutes} of ${drop.requiredMinutes} min</span><span>${esc(progressEstimate(drop, progressStatus))}</span></div>
-        ${channel ? `<div class="inline-actions"><button class="tiny-button" data-action="find-channel" type="button" aria-expanded="${showChannelPicker}" aria-controls="channelPicker" ${searching ? "disabled" : ""}>${searching ? "Finding channels…" : showChannelPicker ? "Refresh channel list" : "Switch channel"}</button></div>` : ""}
+        <p>${esc(campaign.gameName)} · ${renderCampaignLink(campaign)}</p>
       </div>
-      <div class="progress-ring"><svg viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="18"></circle><circle class="ring-progress" cx="22" cy="22" r="18" pathLength="100" stroke-dasharray="${progress} 100"></circle></svg><strong>${drop.progressKnown === false ? "?" : `${progress}%`}</strong></div>
-      ${channel && showChannelPicker ? renderChannelPicker(alternatives, searching) : ""}
-    </div>`;
+      <div class="watch-progress">
+        ${known ? `<progress class="progress-track" max="100" value="${progress}" aria-label="${progress}% watched"></progress>` : ""}
+        <div class="progress-line">
+          <span>${known ? `${esc(drop.currentMinutes)} of ${esc(drop.requiredMinutes)} min` : `Progress unknown · ${esc(drop.requiredMinutes)} min target`}</span>
+          <span>${esc(progressEstimate(drop, channel?.online && !campaign.stale ? progressStatus : null))}</span>
+        </div>
+      </div>
+    </div>
+    ${channel ? `<div class="watch-channel">
+      <div class="channel-details">
+        ${channel.online && (ui.preview || ui.connected) ? '<span class="live-label">Live</span>' : ""}
+        ${channelUrl ? `<a href="${attr(channelUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${attr(channel.name)} on Twitch">@${esc(channel.name)}${externalIcon()}</a>` : `<strong>@${esc(channel.name)}</strong>`}
+        ${channel.viewers != null ? `<span>${esc(formatViewers(channel.viewers))} viewers</span>` : ""}
+      </div>
+      <button class="tiny-button" data-action="find-channel" type="button" aria-expanded="${ui.channelPickerOpen}" aria-controls="channelPicker">
+        ${switchIcon()}${ui.channelPickerOpen ? "Close channels" : "Switch channel"}
+      </button>
+    </div>
+    ${ui.channelPickerOpen ? renderChannelPicker(alternatives, searching) : '<div id="channelPicker" hidden></div>'}` : ""}`;
 }
 
 function renderChannelPicker(channels, searching) {
@@ -649,9 +731,10 @@ function renderChannelPicker(channels, searching) {
     <div class="channel-picker" id="channelPicker" role="group" aria-label="Compatible live channels">
       <div class="channel-picker-head">
         <strong>Compatible live channels</strong>
-        <span role="status">${searching ? "Refreshing Twitch’s compatible channel list…" : channels.length ? `${channels.length} alternative${channels.length === 1 ? "" : "s"} available` : "No live alternatives found"}</span>
+        ${ui.preview ? "" : `<button type="button" class="tiny-button" data-action="refresh-channels" aria-disabled="${searching}">${refreshIcon()} Refresh channel list</button>`}
       </div>
-      ${searching ? '<div class="channel-picker-loading" aria-hidden="true"><span></span><span></span><span></span></div>' : channels.length ? `
+      <p class="field-hint" role="status">${searching ? "Finding compatible live channels…" : channels.length ? `${channels.length} alternative${channels.length === 1 ? "" : "s"} available` : "No live alternatives found"}</p>
+      ${searching ? "" : channels.length ? `
         <div class="channel-options">
           ${channels.map((candidate) => `
             <button class="channel-option" type="button" data-action="select-channel" data-id="${attr(candidate.id)}">
@@ -667,6 +750,10 @@ function renderEmptyWatch(snapshot) {
   if (snapshot.account.browserRenewal?.proofExpired) {
     return `<div class="empty-state"><div>${emptyIcon()}<h3>${active ? "Watching is paused" : "The miner is stopped"}</h3>
       <p>${active ? "Watching will resume when browser access is verified. You can still stop the miner." : "Your saved games and exclusions are available while the browser reconnects."}</p></div></div>`;
+  }
+  if (snapshot.miningRequested && !active) {
+    return `<div class="empty-state"><div>${emptyIcon()}<h3>Mining requested</h3>
+      <p>Waiting for the miner to start. You can cancel the request with Stop miner.</p></div></div>`;
   }
   const hasCampaigns = snapshot.campaigns.length > 0;
   const title = active ? "Looking for work" : hasCampaigns ? "The miner is stopped" : "No campaigns loaded";
@@ -716,14 +803,16 @@ function renderQueue(snapshot, allowedTypes = []) {
             <strong>${esc(reward?.name || drop?.name || campaign.gameName)}</strong>
             ${drop ? `<span>${esc(campaign.gameName)}${reward?.name && reward.name !== drop.name ? ` · ${esc(drop.name)}` : ""}</span>` : ""}
             ${renderCampaignLink(campaign)}
+          </div>
+          <div class="queue-progress">
             ${drop ? `<span>${known ? `${esc(drop.currentMinutes)} of ${esc(drop.requiredMinutes)} min` : `Progress unknown · ${esc(drop.requiredMinutes)} min target`}</span>` : ""}
-            ${campaign.queueEstimate ? `<span class="queue-estimate">${esc(queueExplanation(campaign.queueEstimate))}</span>` : ""}
             ${known ? `<progress class="progress-track" max="${attr(drop.requiredMinutes)}" value="${attr(drop.currentMinutes)}" aria-label="Confirmed watch minutes for ${attr(drop.name)}"></progress>` : ""}
+            <div class="campaign-tags">
+              ${campaign.priorityIndex >= 0 ? `<span class="priority-chip">Priority ${campaign.priorityIndex + 1}</span>` : '<span class="soft-chip">Auto Mode</span>'}
+              ${renderCampaignStatusChip(campaign)}
+            </div>
           </div>
-          <div class="campaign-tags">
-            ${campaign.priorityIndex >= 0 ? `<span class="priority-chip">Priority ${campaign.priorityIndex + 1}</span>` : '<span class="soft-chip">Auto Mode</span>'}
-            ${renderCampaignStatusChip(campaign)}
-          </div>
+          ${campaign.queueEstimate ? `<p class="queue-estimate">${esc(queueExplanation(campaign.queueEstimate))}</p>` : ""}
         </li>`;
       }).join("")}
     </ol>`;
@@ -731,16 +820,37 @@ function renderQueue(snapshot, allowedTypes = []) {
 
 /* Campaigns --------------------------------------------------------------- */
 
-function renderGamePriorities(data) {
+function renderPriorityPanel(data) {
+  const priorities = data.settings.selectedGamePriority;
+  const summary = priorities.length
+    ? `${priorities.length} saved · ${priorities.slice(0, 3).join(" → ")}${priorities.length > 3 ? ` +${priorities.length - 3} more` : ""}`
+    : "Auto Mode chooses your games. Pin a favorite to put it first.";
+  return `<section class="soft-card section-card priority-panel">
+    <div class="section-head">
+      <div>
+        <h2>Game &amp; category priorities</h2>
+        <p>${ui.prioritiesExpanded ? "Save a game once. Future campaigns inherit its place in this list." : esc(summary)}</p>
+      </div>
+      <button class="tiny-button is-accent" type="button" data-action="toggle-priority-panel" aria-expanded="${ui.prioritiesExpanded}" aria-controls="priorityEditor">
+        ${ui.prioritiesExpanded ? "Collapse" : "Manage order"}${chevronIcon()}
+      </button>
+    </div>
+    <div id="priorityEditor" ${ui.prioritiesExpanded ? "" : "hidden"}>${ui.prioritiesExpanded ? renderGamePriorities(data) : ""}</div>
+  </section>`;
+}
+
+function renderCategoryMatches(data) {
   const priorities = data.settings.selectedGamePriority;
   const campaigns = data.snapshot.campaigns;
   const query = ui.gameSearch.trim();
   const remote = ui.gameScope === "twitch";
   const key = (name) => name.toLowerCase();
   const known = new Map();
-  campaigns.filter((c) => ui.gameScope === "all" || (ui.gameScope === "linked" ? c.linked : c.active && !c.excluded))
-    .forEach((c) => known.set(key(c.gameName), c.gameName));
-  if (ui.gameScope === "all") priorities.forEach((name) => known.set(key(name), name));
+  if (!remote && query.length >= 2) {
+    campaigns.filter((c) => ui.gameScope === "all" || (ui.gameScope === "linked" ? c.linked : c.active && !c.excluded))
+      .forEach((c) => known.set(key(c.gameName), c.gameName));
+    if (ui.gameScope === "all") priorities.forEach((name) => known.set(key(name), name));
+  }
   const matches = remote ? ui.gameResults.map((category) => category.name) : query.length >= 2 ? [...known.values()].filter((name) => key(name).includes(key(query)))
     .sort((a, b) => a.localeCompare(b)) : [];
   const resultLimit = remote ? query.length >= 4 ? 50 : 12 : 8;
@@ -751,28 +861,35 @@ function renderGamePriorities(data) {
           ? `${matches.length} Twitch categories. Use 4+ characters to browse all matches.`
           : `${matches.length} ${matches.length === 1 ? "category" : "categories"} on page ${ui.gamePage + 1}. ${ui.gameNextCursor ? "More matches available." : "End of results."}`
           : ui.gamePage ? "No more categories on this page. Go back or refine your search." : "No Twitch categories found. Try a shorter or different name."
-        : "Enter a name and select Search Twitch to load categories, even without Drops campaigns.")
+        : "No Twitch login or active campaign required. Results are cached for 5 minutes.")
     : matches.length ? `${Math.min(8, matches.length)} of ${matches.length} matches` : "No matches in this search scope. You can still save the exact name above.";
   const saved = priorities.some((name) => key(name) === key(query));
   const full = priorities.length >= 500;
-  return `<section class="soft-card section-card priority-panel">
-    <div class="section-head"><div><span class="eyebrow">Your farming order</span><h2>Game & category priorities</h2><p>Save a game once. Future campaigns inherit its place in this list.</p></div><div class="inline-actions"><span class="priority-chip">${priorities.length} saved</span><button class="tiny-button" type="button" data-action="toggle-priority-panel" aria-expanded="${ui.prioritiesExpanded}" aria-controls="priorityEditor">${ui.prioritiesExpanded ? "Collapse" : "Manage order"}</button></div></div>
-    <div class="priority-layout" id="priorityEditor" ${ui.prioritiesExpanded ? "" : "hidden"}>
-      <div class="priority-discovery">
-        <form id="gamePriorityForm" class="priority-form">
-          <label for="gameSearch">Find or add a category</label>
-          <div class="search-field">${searchIcon()}<input id="gameSearch" type="search" maxlength="${remote ? 100 : 200}" autocomplete="off" placeholder="${remote ? "Search games on Twitch" : "Exact Twitch category name"}" aria-describedby="gameSearchHint" value="${attr(ui.gameSearch)}"></div>
-          <label class="sort-control" for="gameScope">Search within <select id="gameScope"><option value="twitch" ${remote ? "selected" : ""}>All Twitch categories</option><option value="all" ${ui.gameScope === "all" ? "selected" : ""}>Loaded & saved games</option><option value="active" ${ui.gameScope === "active" ? "selected" : ""}>Active campaigns</option><option value="linked" ${ui.gameScope === "linked" ? "selected" : ""}>Linked campaigns</option></select></label>
-          <p class="field-hint" id="gameSearchHint">${remote ? "2–3 characters show up to 12 matches. Use 4+ characters to browse all matches, 50 per page. Pages load on request and are cached for 5 minutes. No campaign or Twitch login required." : "Type 2+ characters to search up to 8 local matches, or save an exact Twitch category name manually."}</p>
-          ${remote ? `<button class="button button-primary" type="submit" ${query.length < 2 || query.length > 100 || ui.gameSearchLoading ? "disabled" : ""}>${ui.gameSearchLoading ? "Searching Twitch…" : "Search Twitch"}</button>`
-            : `<button class="button button-primary" type="submit" ${!query || saved || full ? "disabled" : ""}>${saved ? "Already prioritized" : full ? "500-game limit reached" : "Save category at end"}</button>`}
-        </form>
+  return `
+          ${remote ? `<button class="button button-primary" type="submit" form="gamePriorityForm" ${query.length < 2 || query.length > 100 || ui.gameSearchLoading ? "disabled" : ""}>${ui.gameSearchLoading ? "Searching Twitch…" : "Search Twitch"}</button>`
+            : `<button class="button button-primary" type="submit" form="gamePriorityForm" ${!query || saved || full ? "disabled" : ""}>${saved ? "Already prioritized" : full ? "500-game limit reached" : "Save category at end"}</button>`}
         ${remote || query.length >= 2 ? `<div class="game-results" data-page-key="${attr(`${ui.gameScope}:${ui.gameResultQuery}:${ui.gamePage}`)}" aria-label="Matching categories" aria-busy="${remote && ui.gameSearchLoading}"><p class="field-hint ${ui.gameSearchError ? "search-error" : ""}" role="status">${esc(resultMessage)}</p>${matches.slice(0, resultLimit).map((name) => {
           const index = priorities.findIndex((game) => key(game) === key(name));
           const hasCampaign = campaigns.some((campaign) => key(campaign.gameName) === key(name));
           return `<button class="game-result" type="button" data-action="add-priority" data-game="${attr(name)}" ${index >= 0 || full ? "disabled" : ""}><span>${esc(name)}${remote ? `<small>${hasCampaign ? "Campaign loaded" : "No campaign loaded"}</small>` : ""}</span><span>${index >= 0 ? `#${index + 1} saved` : full ? "List full" : "+ Add"}</span></button>`;
         }).join("")}</div>` : ""}
-        ${remote && query.length >= 4 && ui.gameResultQuery === query && (ui.gamePage > 0 || ui.gameNextCursor) ? `<nav class="pagination" aria-label="Category search pages"><button class="tiny-button" type="button" data-action="category-page" data-offset="-1" ${ui.gamePage === 0 || ui.gameSearchLoading ? "disabled" : ""}>Previous</button><span>Page ${ui.gamePage + 1}</span><button class="tiny-button" type="button" data-action="category-page" data-offset="1" ${!ui.gameNextCursor || ui.gameSearchLoading ? "disabled" : ""}>Next</button></nav>` : ""}
+        ${remote && query.length >= 4 && ui.gameResultQuery === query && (ui.gamePage > 0 || ui.gameNextCursor) ? `<nav class="pagination" aria-label="Category search pages"><button class="tiny-button" type="button" data-action="category-page" data-offset="-1" ${ui.gamePage === 0 || ui.gameSearchLoading ? "disabled" : ""}>Previous</button><span>Page ${ui.gamePage + 1}</span><button class="tiny-button" type="button" data-action="category-page" data-offset="1" ${!ui.gameNextCursor || ui.gameSearchLoading ? "disabled" : ""}>Next</button></nav>` : ""}`;
+}
+
+function renderGamePriorities(data) {
+  const priorities = data.settings.selectedGamePriority;
+  const campaigns = data.snapshot.campaigns;
+  const remote = ui.gameScope === "twitch";
+  const key = (name) => name.toLowerCase();
+  return `<div class="priority-layout">
+      <div class="priority-discovery">
+        <form id="gamePriorityForm" class="priority-form">
+          <label for="gameSearch">Find or add a category</label>
+          <div class="search-field">${searchIcon()}<input id="gameSearch" type="search" maxlength="${remote ? 100 : 200}" autocomplete="off" placeholder="${remote ? "Search games on Twitch" : "Exact Twitch category name"}" aria-describedby="gameSearchHint" value="${attr(ui.gameSearch)}"></div>
+          <label class="sort-control" for="gameScope">Search within <select id="gameScope"><option value="twitch" ${remote ? "selected" : ""}>All Twitch categories</option><option value="all" ${ui.gameScope === "all" ? "selected" : ""}>Loaded & saved games</option><option value="active" ${ui.gameScope === "active" ? "selected" : ""}>Active campaigns</option><option value="linked" ${ui.gameScope === "linked" ? "selected" : ""}>Linked campaigns</option></select></label>
+          <p class="field-hint" id="gameSearchHint">${remote ? "Enter at least 2 characters for up to 12 matches. With 4 or more, browse all matches in pages of 50." : "Type 2+ characters to search up to 8 local matches, or save an exact Twitch category name manually."}</p>
+        </form>
+        <div id="gameMatches">${renderCategoryMatches(data)}</div>
       </div>
       <div class="priority-order">
         <div class="priority-list-head"><strong>First available game wins</strong>${priorities.length ? '<button class="tiny-button" data-action="clear-priorities" type="button">Clear all</button>' : ""}</div>
@@ -783,21 +900,40 @@ function renderGamePriorities(data) {
             : matching.some((c) => c.upcoming && !c.excluded) ? "Upcoming campaign"
             : matching.length && matching.every((c) => c.excluded) ? "Campaigns excluded"
             : "Waiting for a campaign";
-          return `<li class="priority-row"><label class="priority-position"><span class="sr-only">Priority position for ${esc(name)}</span><input id="priorityPosition-${attr(encodeURIComponent(name))}" type="number" inputmode="numeric" min="1" max="${priorities.length}" value="${index + 1}" data-priority-game="${attr(name)}"></label><div class="priority-copy"><strong>${esc(name)}</strong><span class="${active.length ? "priority-available" : ""}">${status}</span></div><div class="priority-controls"><button class="tiny-button" type="button" data-action="move-priority" data-game="${attr(name)}" data-offset="-1" ${index === 0 ? "disabled" : ""} aria-label="Move ${attr(name)} earlier">↑</button><button class="tiny-button" type="button" data-action="move-priority" data-game="${attr(name)}" data-offset="1" ${index === priorities.length - 1 ? "disabled" : ""} aria-label="Move ${attr(name)} later">↓</button><button class="tiny-button" type="button" data-action="toggle-priority" data-game="${attr(name)}" aria-label="Remove ${attr(name)} priority">×</button></div></li>`;
+          return `<li class="priority-row"><label class="priority-position"><span class="sr-only">Priority position for ${esc(name)}</span><input id="priorityPosition-${attr(encodeURIComponent(name))}" type="number" inputmode="numeric" min="1" max="${priorities.length}" value="${index + 1}" data-priority-game="${attr(name)}"></label><div class="priority-copy"><strong>${esc(name)}</strong><span class="${active.length ? "priority-available" : ""}">${status}</span></div><div class="priority-controls"><button class="tiny-button" type="button" data-action="move-priority" data-game="${attr(name)}" data-offset="-1" ${index === 0 ? "disabled" : ""} aria-label="Move ${attr(name)} earlier">${moveIcon()}</button><button class="tiny-button" type="button" data-action="move-priority" data-game="${attr(name)}" data-offset="1" ${index === priorities.length - 1 ? "disabled" : ""} aria-label="Move ${attr(name)} later">${moveIcon()}</button><button class="tiny-button" type="button" data-action="toggle-priority" data-game="${attr(name)}" aria-label="Remove ${attr(name)} priority">${closeIcon()}</button></div></li>`;
         }).join("")}</ol>` : '<div class="priority-empty"><strong>Auto Mode is choosing your games</strong><p>Add a favorite to put it first. You can change its position with the arrows or enter a rank.</p></div>'}
-        <p class="field-hint priority-footnote">${data.settings.fallbackToOtherGames ? "When saved games have no eligible live work, the miner uses your Auto Mode order." : "Fallback is off. With priorities saved, the miner waits when those games have no eligible linked work."} Exclusions still apply. <button class="text-button" type="button" data-view="settings">Adjust fallback</button></p>
+        <p class="field-hint priority-footnote">${data.settings.fallbackToOtherGames ? "When saved games have no eligible live work, the miner uses your Auto Mode order." : "Fallback is off. With priorities saved, the miner waits when those games have no eligible linked work."} Exclusions still apply. <button class="text-button" type="button" data-view="settings" data-id="timingHeading">Adjust fallback</button></p>
       </div>
     </div>
-  </section>`;
+  `;
 }
 
-function renderCampaigns(data) {
-  const campaigns = data.snapshot.campaigns;
-  const tv = data.snapshot.account.capabilities?.discovery === "twitch_public_catalog";
-  if (!tv && ["account_inventory", "public_catalog"].includes(ui.campaignFilter)) ui.campaignFilter = "all";
+function matchesName(name, query) {
+  return !!name && name.toLowerCase().includes(query);
+}
+
+function campaignMatch(campaign, query) {
+  if (!query || matchesName(`${campaign.gameName} ${campaign.name}`, query)) return "";
+  for (const drop of campaign.drops) {
+    if (matchesName(drop.name, query)) return `Drop · ${drop.name}`;
+    const reward = drop.rewards.find(item => matchesName(item.name, query));
+    if (reward) return `Reward · ${reward.name}`;
+  }
+  return null;
+}
+
+function renderFilters(filters, selected, group, label) {
+  return `<div class="filter-pills" role="group" aria-label="${attr(label)}">
+    ${filters.map(([filter, text]) => `<button class="filter-pill" type="button" data-action="${attr(group)}-filter" data-filter="${attr(filter)}" aria-pressed="${selected === filter}">${esc(text)}</button>`).join("")}
+  </div>`;
+}
+
+function renderCampaignMatches(snapshot) {
+  const {campaigns, account} = snapshot;
+  const tv = account.capabilities?.discovery === "twitch_public_catalog";
   const query = ui.campaignSearch.trim().toLowerCase();
   const filtered = campaigns.filter((campaign) => {
-    const matchesQuery = !query || `${campaign.gameName} ${campaign.name}`.toLowerCase().includes(query);
+    if (campaignMatch(campaign, query) === null) return false;
     const matchesFilter = ui.campaignFilter === "all"
       || (ui.campaignFilter === "active" && campaign.active && !campaign.excluded)
       || (ui.campaignFilter === "upcoming" && campaign.upcoming && !campaign.excluded)
@@ -806,7 +942,7 @@ function renderCampaigns(data) {
       || (tv && ["account_inventory", "public_catalog"].includes(ui.campaignFilter) && campaign.discoverySource === ui.campaignFilter)
       || (ui.campaignFilter === "priority" && campaign.priorityIndex >= 0)
       || (ui.campaignFilter === "excluded" && campaign.excluded);
-    return matchesQuery && matchesFilter;
+    return matchesFilter;
   }).sort((a, b) => {
     const ending = (c) => c.active && c.endsAt ? Date.parse(c.endsAt) || Infinity : Infinity;
     const rank = (c) => c.priorityIndex < 0 ? Infinity : c.priorityIndex;
@@ -817,6 +953,18 @@ function renderCampaigns(data) {
   const pageCount = Math.max(1, Math.ceil(filtered.length / 24));
   ui.campaignPage = Math.min(ui.campaignPage, pageCount - 1);
   const visible = filtered.slice(ui.campaignPage * 24, (ui.campaignPage + 1) * 24);
+  return `
+        <div class="section-head result-summary">
+          <h2 id="campaignResults" tabindex="-1" aria-live="polite">${filtered.length === campaigns.length ? `${campaigns.length} campaign${campaigns.length === 1 ? "" : "s"}` : `${filtered.length} of ${campaigns.length} campaigns`}${pageCount > 1 ? ` · Page ${ui.campaignPage + 1} of ${pageCount}` : ""}</h2>
+          ${query || ui.campaignFilter !== "all" ? '<button type="button" class="text-button" data-action="clear-campaign">Clear filters</button>' : ""}
+        </div>
+        ${filtered.length ? `<div class="campaign-list">${visible.map(campaign => renderCampaignRow(campaign, campaignMatch(campaign, query))).join("")}</div>` : renderFilteredEmpty(campaigns.length, snapshot)}
+        ${renderPagination("campaign", ui.campaignPage, pageCount)}`;
+}
+
+function renderCampaigns(data) {
+  const tv = data.snapshot.account.capabilities?.discovery === "twitch_public_catalog";
+  if (!tv && ["account_inventory", "public_catalog"].includes(ui.campaignFilter)) ui.campaignFilter = "all";
   const filters = [["all", "All"], ["active", "Active"], ["upcoming", "Upcoming"], ["linked", "Linked"], ["unlinked", "Unlinked"], ["priority", "Priority"], ["excluded", "Excluded"]];
   if (tv) filters.splice(1, 0, ["account_inventory", "In my inventory"], ["public_catalog", "Catalog discoveries"]);
 
@@ -826,29 +974,32 @@ function renderCampaigns(data) {
       ${tv ? `<p class="field-hint">Twitch supplies your inventory and progress. SunkwiBOT lists other campaigns to explore.
         ${data.snapshot.catalogUpdatedAt ? `Last public catalog scan ${esc(formatDateTime(data.snapshot.catalogUpdatedAt))}.` : "Waiting for the first public catalog scan."}</p>` : ""}
       ${data.snapshot.inventoryStatus ? `<p class="field-hint" role="status">${esc(data.snapshot.inventoryStatus)}</p>` : ""}
-      ${renderGamePriorities(data)}
-      <section class="soft-card toolbar">
-        <label class="search-field">
-          ${searchIcon()}
-          <span class="sr-only">Search campaigns</span>
-          <input id="campaignSearch" type="search" autocomplete="off" placeholder="Search games or campaigns" value="${attr(ui.campaignSearch)}">
-        </label>
-        <div class="filter-pills" role="group" aria-label="Campaign filters">
-          ${filters.map(([filter, label]) => `<button class="filter-pill ${ui.campaignFilter === filter ? "is-active" : ""}" type="button" data-action="campaign-filter" data-filter="${filter}" aria-pressed="${ui.campaignFilter === filter}">${label}</button>`).join("")}
-        </div>
-      </section>
+      ${renderPriorityPanel(data)}
       <div class="campaign-layout">
       <section class="soft-card section-card campaign-results" aria-label="Drop campaigns">
-        <div class="section-head">
-          <div><h2>${filtered.length === campaigns.length ? `${campaigns.length} campaign${campaigns.length === 1 ? "" : "s"}` : `${filtered.length} of ${campaigns.length} campaigns`}</h2><p>Pinned games are mined first, in order. Excluded campaigns stay listed but are never mined.</p></div>
+        <div class="toolbar">
+          <label class="search-field">
+            ${searchIcon()}
+            <span class="sr-only">Search campaigns</span>
+            <input id="campaignSearch" type="search" autocomplete="off" placeholder="Game, campaign, drop or reward" value="${attr(ui.campaignSearch)}">
+          </label>
           <label class="sort-control">Sort <select id="campaignSort">${[["priority", "Game priority"], ["ending", "Ending soon"], ["name", "Game name"]].map(([value, label]) => `<option value="${value}" ${ui.campaignSort === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
         </div>
-        ${filtered.length ? `<div class="campaign-list">${visible.map(renderCampaignRow).join("")}</div>` : renderFilteredEmpty(campaigns.length, data.snapshot)}
-        ${pageCount > 1 ? `<div class="pagination"><button class="tiny-button" data-action="campaign-page" data-offset="-1" ${ui.campaignPage === 0 ? "disabled" : ""}>Previous</button><span role="status">Page ${ui.campaignPage + 1} of ${pageCount}</span><button class="tiny-button" data-action="campaign-page" data-offset="1" ${ui.campaignPage === pageCount - 1 ? "disabled" : ""}>Next</button></div>` : ""}
+        ${renderFilters(filters, ui.campaignFilter, "campaign", "Campaign filters")}
+        <div id="campaignMatches">${renderCampaignMatches(data.snapshot)}</div>
       </section>
       ${renderRewardCampaigns(data.snapshot)}
       </div>
     </div>`;
+}
+
+function renderPagination(group, page, pages) {
+  if (pages < 2) return "";
+  return `<div class="pagination">
+    <button class="tiny-button" type="button" data-action="${attr(group)}-page" data-offset="-1" ${page === 0 ? "disabled" : ""}>Previous</button>
+    <span role="status">Page ${page + 1} of ${pages}</span>
+    <button class="tiny-button" type="button" data-action="${attr(group)}-page" data-offset="1" ${page === pages - 1 ? "disabled" : ""}>Next</button>
+  </div>`;
 }
 
 function renderRewardCampaigns(snapshot) {
@@ -872,7 +1023,7 @@ function renderRewardCampaigns(snapshot) {
     : "";
   return `<aside class="soft-card reward-panel" aria-labelledby="rewardCampaignHeading">
     <div class="reward-heading">
-      <h2 id="rewardCampaignHeading">Open Reward Campaigns${authenticated && available ? ` <span class="reward-count">${campaigns.length}</span>` : ""}</h2>
+      <h2 id="rewardCampaignHeading" tabindex="-1">Open Reward Campaigns${authenticated && available ? ` <span class="reward-count">${campaigns.length}</span>` : ""}</h2>
       <button class="tiny-button" type="button" data-action="toggle-rewards" aria-label="${ui.rewardsExpanded ? "Hide" : "Show"} reward campaigns" aria-expanded="${ui.rewardsExpanded}" aria-controls="rewardCampaignList">${ui.rewardsExpanded ? "Hide" : "Show"}</button>
     </div>
     <p class="reward-note">${publicListing ? `Public listings from SunkwiBOT. Check Twitch for your eligibility and grant counts.${snapshot.rewardCatalogUpdatedAt ? ` Last scan ${esc(formatDateTime(snapshot.rewardCatalogUpdatedAt))}.` : ""}` : "View-only. No automatic mining or claiming."}</p>
@@ -880,8 +1031,8 @@ function renderRewardCampaigns(snapshot) {
     ${ui.rewardsExpanded ? `
       ${message ? `<p class="drop-empty" role="status">${message}</p>` : ""}
       ${authenticated && campaigns.length ? `<div class="reward-list">${campaigns.slice(ui.rewardPage * pageSize, (ui.rewardPage + 1) * pageSize).map(campaign => renderRewardRow(campaign, !publicListing)).join("")}</div>` : ""}
-      ${authenticated && pages > 1 ? `<nav class="reward-pagination" aria-label="Reward campaign pages"><button class="tiny-button" type="button" data-action="reward-page" data-offset="-1" aria-label="Previous rewards" ${ui.rewardPage === 0 ? "disabled" : ""}>←</button><span role="status">${ui.rewardPage + 1} / ${pages}</span><button class="tiny-button" type="button" data-action="reward-page" data-offset="1" aria-label="Next rewards" ${ui.rewardPage === pages - 1 ? "disabled" : ""}>→</button></nav>` : ""}
-      <a class="reward-twitch-link" href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener noreferrer">View on Twitch <span aria-hidden="true">↗</span><span class="sr-only"> (opens in a new tab)</span></a>
+      ${authenticated && pages > 1 ? `<nav class="reward-pagination" aria-label="Reward campaign pages"><button class="tiny-button" type="button" data-action="reward-page" data-offset="-1" aria-label="Previous rewards" ${ui.rewardPage === 0 ? "disabled" : ""}>${arrowIcon()}</button><span role="status">${ui.rewardPage + 1} / ${pages}</span><button class="tiny-button" type="button" data-action="reward-page" data-offset="1" aria-label="Next rewards" ${ui.rewardPage === pages - 1 ? "disabled" : ""}>${arrowIcon()}</button></nav>` : ""}
+      <a class="reward-twitch-link" href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener noreferrer">View on Twitch ${externalIcon()}<span class="sr-only"> (opens in a new tab)</span></a>
     ` : ""}</div>
   </aside>`;
 }
@@ -900,7 +1051,7 @@ function renderRewardRow(campaign, showGrantCounts) {
     <p class="reward-context">${esc([campaign.brand, campaign.gameName || "Across Twitch"].filter(Boolean).join(" · "))}</p>
     <p class="reward-preview">${names.length ? `${esc(names.slice(0, 2).join(", "))}${names.length > 2 ? ` · +${names.length - 2} more` : ""}` : "Reward details on Twitch"}</p>
     ${showGrantCounts && groups.length <= 1 ? `<p class="reward-context">Times earned · ${earned(singleGroup)}${groupLabel ? ` · ${esc(groupLabel)}` : ""}</p>` : ""}
-    <div class="reward-row-footer"><span>Ends ${esc(formatRelative(campaign.endsAt))}</span><button class="text-button" type="button" data-action="toggle-reward-details" data-id="${attr(campaign.id)}" aria-label="${expanded ? "Hide" : "Show"} details for ${attr(campaign.name)}" aria-expanded="${expanded}" aria-controls="${detailsId}">${expanded ? "Less" : "Details"} <span aria-hidden="true">${expanded ? "▴" : "▾"}</span></button></div>
+    <div class="reward-row-footer"><span>Ends ${esc(formatRelative(campaign.endsAt))}</span><button class="text-button" type="button" data-action="toggle-reward-details" data-id="${attr(campaign.id)}" aria-label="${expanded ? "Hide" : "Show"} details for ${attr(campaign.name)}" aria-expanded="${expanded}" aria-controls="${detailsId}">${expanded ? "Less" : "Details"} ${chevronIcon()}</button></div>
     <div class="reward-details" id="${detailsId}" ${expanded ? "" : "hidden"}>
       ${campaign.summary ? `<p>${esc(campaign.summary)}</p>` : ""}
       ${names.length ? `<p><strong>Rewards:</strong> ${esc(names.join(", "))}</p>` : ""}
@@ -921,11 +1072,12 @@ function renderCampaignStatusChip(campaign) {
 function renderCampaignLink(campaign) {
   const url = safeTwitchUrl(campaign.campaignUrl);
   return url
-    ? `<a class="campaign-link" href="${attr(url)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${attr(campaign.name)} campaign on Twitch (opens in a new tab)"><span>${esc(campaign.name)}</span><span class="external-mark" aria-hidden="true">↗</span></a>`
+    ? `<a class="campaign-link" href="${attr(url)}" target="_blank" rel="noopener noreferrer" aria-label="Open ${attr(campaign.name)} campaign on Twitch (opens in a new tab)"><span>${esc(campaign.name)}</span>${externalIcon()}</a>`
     : esc(campaign.name);
 }
 
-function renderCampaignRow(campaign) {
+function renderCampaignRow(campaign, match) {
+  const known = campaign.drops.every(drop => drop.progressKnown !== false);
   const priority = campaign.priorityIndex;
   const linkLabel = campaign.linkStatusKnown ? (campaign.linked ? "Linked" : "Unlinked") : "Link unknown";
   const source = {account_inventory: "In my inventory", public_catalog: "Public catalog", retained: "Previously seen"}[campaign.discoverySource];
@@ -944,25 +1096,27 @@ function renderCampaignRow(campaign) {
     <article class="campaign-row ${campaign.excluded ? "is-excluded" : ""}">
       ${renderArt(campaign)}
       <div class="campaign-copy">
+        <div class="campaign-title"><h3>${esc(campaign.gameName)}</h3>${renderCampaignStatusChip(campaign)}</div>
+        <p>${renderCampaignLink(campaign)}</p>
+        ${match ? `<p class="match-label">${esc(match)}</p>` : ""}
         <div class="campaign-tags">
-          ${renderCampaignStatusChip(campaign)}
-          ${source ? `<span class="soft-chip is-plain">${esc(source)}</span>` : ""}
-          <span class="soft-chip">${linkLabel}</span>
           ${priority >= 0 ? `<span class="priority-chip">Priority ${priority + 1}</span>` : ""}
+          <span class="soft-chip">${linkLabel}</span>
+          ${source ? `<span class="soft-chip is-plain">${esc(source)}</span>` : ""}
           ${timing ? `<span class="soft-chip is-plain">${esc(timing)}</span>` : ""}
         </div>
-        <h3>${esc(campaign.gameName)}</h3>
-        <p>${renderCampaignLink(campaign)}</p>
-        <progress class="progress-track" max="100" ${campaign.drops.some((drop) => drop.progressKnown === false) ? "" : `value="${progress}"`} aria-label="${campaign.drops.some((drop) => drop.progressKnown === false) ? "Progress unknown" : `${progress}% watched`}"></progress>
-        <div class="progress-line"><span>${campaign.drops.some((drop) => drop.progressKnown === false) ? "Progress incomplete" : `${progress}% watched`}</span><span>${campaign.claimedDrops}/${campaign.totalDrops} claimed · ${campaign.drops.some((drop) => drop.progressKnown === false) ? "Progress unknown" : `${campaign.remainingMinutes}m left`}</span></div>
+      </div>
+      <div class="campaign-progress">
+        ${known ? `<progress class="progress-track" max="100" value="${progress}" aria-label="${progress}% watched"></progress>` : ""}
+        <div class="progress-line"><span>${known ? `${progress}% watched` : "Progress incomplete"}</span><span>${esc(campaign.claimedDrops)}/${esc(campaign.totalDrops)} claimed · ${known ? `${esc(campaign.remainingMinutes)}m left` : "Progress unknown"}</span></div>
       </div>
       <div class="campaign-actions">
-        <button class="tiny-button ${priority >= 0 ? "" : "is-accent"}" type="button" data-action="toggle-priority" data-game="${attr(campaign.gameName)}">${priority >= 0 ? "Unpin" : "Pin game"}</button>
+        <button class="tiny-button ${priority >= 0 ? "" : "is-accent"}" type="button" data-action="toggle-priority" data-id="${attr(campaign.id)}" data-game="${attr(campaign.gameName)}">${priority >= 0 ? "Unpin" : "Pin game"}</button>
         <button class="tiny-button" type="button" data-action="toggle-exclusion" data-id="${attr(campaign.id)}" data-excluded="${campaign.excluded}">${campaign.excluded ? "Restore" : "Exclude"}</button>
-        ${linkUrl ? `<a class="tiny-button" href="${attr(linkUrl)}" target="_blank" rel="noopener noreferrer">Link account ↗</a>` : ""}
-        <button class="tiny-button drops-toggle" type="button" data-action="toggle-drops" data-id="${attr(campaign.id)}" aria-expanded="${expanded}" aria-controls="${detailsId}">${campaign.drops.length} drop${campaign.drops.length === 1 ? "" : "s"} <span class="chevron" aria-hidden="true">${expanded ? "▴" : "▾"}</span></button>
+        ${linkUrl ? `<a class="tiny-button" href="${attr(linkUrl)}" target="_blank" rel="noopener noreferrer">Link account ${externalIcon()}</a>` : ""}
+        <button class="tiny-button drops-toggle" type="button" data-action="toggle-drops" data-id="${attr(campaign.id)}" aria-expanded="${expanded}" aria-controls="${detailsId}">${campaign.drops.length} drop${campaign.drops.length === 1 ? "" : "s"}${chevronIcon()}</button>
       </div>
-      ${expanded ? renderDropList(campaign, detailsId) : ""}
+      ${expanded ? renderDropList(campaign, detailsId) : `<div id="${detailsId}" hidden></div>`}
     </article>`;
 }
 
@@ -1024,7 +1178,7 @@ async function loadClaimHistory(attempt = 0) {
   const timeout = window.setTimeout(() => request.abort(), 12000);
   try {
     const response = ui.preview ? null : await fetch("/api/claims", {cache:"no-store", signal:request.signal});
-    const body = response ? await response.json() : {records: []};
+    const body = response ? await response.json() : {records: ui.data.previewClaims || []};
     if (response && !response.ok) throw new Error(body.error || "History could not be loaded.");
     if (ui.historyRequest !== request || historyKey(ui.data.snapshot) !== key) return;
     if (request.signal.aborted) throw new Error("History request timed out.");
@@ -1052,11 +1206,63 @@ async function loadClaimHistory(attempt = 0) {
   }
 }
 
+function renderClaimMatches(rows) {
+  const query = ui.historySearch.trim().toLowerCase();
+  const filtered = rows.filter(row =>
+    (ui.historyFilter === "all" || row.state === ui.historyFilter) &&
+    (!query || [row.reward, row.game, row.campaign].some(name => matchesName(name, query))));
+  const filtering = query || ui.historyFilter !== "all";
+  const pageSize = 50;
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  ui.historyPage = Math.min(ui.historyPage, pages - 1);
+  const start = ui.historyPage * pageSize;
+  return `
+      <div class="section-head result-summary">
+        <p role="status" id="historyResults" tabindex="-1">${pages > 1 ? `${start + 1}–${Math.min(start + pageSize, filtered.length)} of ` : ""}${filtered.length} claim${filtered.length === 1 ? "" : "s"}${filtering ? " matching" : ""}${ui.historyError ? " · Last loaded records" : ""}</p>
+        ${filtering ? '<button type="button" class="text-button" data-action="clear-history">Clear filters</button>' : ""}
+      </div>
+      ${filtered.length ? `<ul class="claim-list">${filtered.slice(start, start + pageSize).map(row => `
+        <li class="drop-item">
+          <div class="drop-copy"><strong>${esc(row.reward)}</strong><span>${esc(row.game)} · ${esc(row.campaign)}</span></div>
+          ${row.state === "confirmed" ? '<span class="status-chip is-claimed">Confirmed</span>' : '<span class="status-chip is-upcoming">Pending reconciliation</span>'}
+          <time datetime="${attr(row.recordedAt)}">${esc(formatDateTime(row.recordedAt))}</time>
+        </li>`).join("")}</ul>` : '<p>No claims match your search and status filter.</p>'}
+      ${renderPagination("history", ui.historyPage, pages)}`;
+}
+
 function renderHistory(data) {
   const account = data.snapshot.account;
+  if (!account.authenticated) {
+    return `<section class="soft-card empty-state"><div>${emptyIcon()}
+      <h2>Connect Twitch to view claim history.</h2>
+      <p>Saved claims are specific to your Twitch account.</p>
+      <div class="empty-actions"><button type="button" class="button button-primary" data-view="overview">Go to Overview</button></div>
+    </div></section>`;
+  }
   const rows = ui.historyAccount === account.userId ? (ui.historyRecords || []) : [];
-  return `<section class="soft-card section-card"><div class="section-head"><div><h2>Claim history</h2><p>Saved for this Twitch account. Dates show when confirmation was first recorded. Pending claims await fresh Twitch evidence; they are never blindly replayed.</p></div><button class="button button-quiet" data-action="reload-history" type="button">Refresh history</button></div>
-    ${!account.authenticated ? '<p>Connect Twitch to view claim history.</p>' : ui.historyLoading && !rows.length ? '<p role="status">Loading claim history…</p>' : ui.historyError ? renderError(ui.historyError) : !rows.length ? '<p>No recorded claims yet.</p>' : `<ul class="drop-list">${rows.map(row => `<li class="drop-item"><div class="drop-copy"><strong>${esc(row.reward)}</strong><span>${esc(row.game)} · ${esc(row.campaign)}</span></div><span>${row.state === "confirmed" ? "Confirmed" : "Pending reconciliation"}</span><time datetime="${attr(row.recordedAt)}">${esc(formatDateTime(row.recordedAt))}</time></li>`).join("")}</ul>`}
+  const pending = rows.filter(row => row.state === "pending").length;
+  return `<section class="soft-card section-card history-panel">
+    <div class="section-head">
+      <div><h2>Recorded claims</h2>
+        <p>Saved for this Twitch account. Pending claims wait for fresh Twitch inventory before a retry.</p>
+      </div>
+      <button class="tiny-button" data-action="reload-history" type="button" aria-disabled="${!!ui.historyLoading}">${refreshIcon()} Refresh history</button>
+    </div>
+    ${ui.historyLoading ? '<p class="field-hint" role="status">Loading claim history…</p>' : ""}
+    ${ui.historyError ? renderError(ui.historyError) : ""}
+    ${rows.length ? `
+      <div class="toolbar">
+        <label class="search-field">${searchIcon()}<span class="sr-only">Search claim history</span>
+          <input id="historySearch" type="search" autocomplete="off" placeholder="Reward, game or campaign" value="${attr(ui.historySearch)}">
+        </label>
+        ${renderFilters([["all", "All"], ["confirmed", "Confirmed"], ["pending", `Pending (${pending})`]], ui.historyFilter, "history", "Claim status")}
+      </div>
+      <div id="historyMatches">${renderClaimMatches(rows)}</div>
+    ` : ui.historyError || ui.historyLoading ? "" : `
+      <div class="empty-state"><div>${emptyIcon()}<h3>No recorded claims yet.</h3>
+        <p>Find a campaign to start earning Drops.</p>
+        <div class="empty-actions"><button class="button button-quiet" data-view="campaigns" type="button">Browse campaigns</button></div>
+      </div></div>`}
   </section>`;
 }
 
@@ -1071,14 +1277,14 @@ function renderActivity(data) {
       ${data.snapshot.error ? renderError(data.snapshot.error) : ""}
       <section class="soft-card section-card">
         <div class="section-head">
-          <div><h2>Miner timeline</h2><p>What the miner selected, refreshed, watched, or claimed.</p></div>
-          <span class="head-meta">${activities.length} event${activities.length === 1 ? "" : "s"}${errors ? ` · ${errors} error${errors === 1 ? "" : "s"}` : ""}</span>
+          <div><h2>Miner timeline</h2><p>${activities.length} event${activities.length === 1 ? "" : "s"}${errors ? ` · ${errors} error${errors === 1 ? "" : "s"}` : ""} · Newest first</p></div>
+          <button class="tiny-button" data-action="jump-section" data-id="logHeading" type="button">Jump to log${chevronIcon()}</button>
         </div>
         ${activities.length ? renderTimeline(activities) : renderTimelineEmpty()}
       </section>
       <section class="soft-card section-card">
         <div class="section-head">
-          <div><h2>Runtime log</h2><p>Bounded diagnostic output stored in the data volume. Enable verbose logs in Settings for more detail.</p></div>
+          <div><h2 id="logHeading" tabindex="-1">Runtime log</h2><p>Stored in the data volume. Enable verbose logs in Settings for more detail.</p></div>
           <div class="card-actions">
             <button class="tiny-button" data-action="copy-logs" type="button">Copy</button>
             <button class="tiny-button" data-action="clear-logs" type="button">Clear</button>
@@ -1086,7 +1292,7 @@ function renderActivity(data) {
         </div>
         <div class="log-window">
           <div class="log-head"><span>runtime.log</span><span>last ${data.logs.length} entries</span></div>
-          <pre class="log-body" id="logBody">${esc(logText)}</pre>
+          <pre class="log-body" id="logBody" tabindex="0" aria-labelledby="logHeading">${esc(logText)}</pre>
         </div>
       </section>
     </div>`;
@@ -1122,7 +1328,7 @@ function renderSessionHealth({account, sessionHealth: health, miningRequested, l
       : health.renewalMode === "docker_sdk" && !health.restartCapable ? "Start the browser service to resume renewal."
       : "OAuth and browser proof have separate lifetimes. Times are local.");
   return `<section class="soft-card section-card" aria-labelledby="healthHeading">
-    <div class="section-head"><div><h2 id="healthHeading">Session health</h2>
+    <div class="section-head"><div><h2 id="healthHeading" tabindex="-1">Session health</h2>
       <p role="status">${esc(status)} · ${miningRequested ? "Mining requested" : "Mining stopped"}</p></div>
       ${account.authenticated && !loginAttempt ? '<button type="button" class="button button-quiet" data-action="check-session">Check session</button>' : ""}
     </div>
@@ -1155,7 +1361,7 @@ function renderDiscordSettings(discord = {}, operationalAlerts = false) {
     unreadable:"The saved webhook could not be opened. Restore the encryption key or remove the webhook.",
   };
   return `<section class="soft-card section-card" aria-labelledby="discordHeading">
-    <h2 id="discordHeading">Discord notifications</h2>
+    <h2 id="discordHeading" tabindex="-1">Discord notifications</h2>
     <p class="field-hint">${discord.configured ? "Connected. Confirmed Drop claims are sent to your Discord channel." : "Connect a channel webhook to receive confirmed Drop claims."}</p>
     ${renderToggle("Operational alerts", "Notify this channel when sign-in needs attention, mining is interrupted for 30 minutes, or service recovers.", "operationalAlerts", operationalAlerts)}
     ${messages[discord.delivery] ? `<p role="status">${esc(messages[discord.delivery])}</p>` : ""}
@@ -1170,13 +1376,22 @@ function renderSettings(data) {
   const settings = data.settings;
   const snapshot = data.snapshot;
   const authenticated = snapshot.account.authenticated;
+  const health = renderSessionHealth(snapshot, settings);
+  const sections = [
+    ...(health ? [["health", "Session health"]] : []),
+    ["timing", "Timing"], ["service", "Service"], ["discord", "Discord notifications"],
+    ["reward", "Reward filters"], ["auto", "Auto Mode order"], ["reset", "Resets"],
+  ];
   return `
-    <div class="page-stack">
+    <div class="page-stack settings-page">
+      <nav class="section-shortcuts" aria-label="Settings sections">
+        ${sections.map(([key, label]) => `<button type="button" data-action="jump-section" data-id="${key}Heading">${label}</button>`).join("")}
+      </nav>
       ${renderAccountOverview(snapshot.account, false)}
-      ${renderSessionHealth(snapshot, settings)}
+      ${health}
       <div class="grid-two">
         <section class="soft-card section-card">
-          <div class="section-head"><div><h2>Timing</h2><p>Intervals are normalized by the server before they are saved.</p></div></div>
+          <div class="section-head"><div><h2 id="timingHeading" tabindex="-1">Timing</h2><p>Timing and preference changes save automatically.</p></div></div>
           <div class="settings-group">
             ${renderRange("Progress check", "How often the runtime checks Twitch-reported Drop progress.", "watchIntervalSeconds", settings.watchIntervalSeconds, 20, 300, 1, "seconds")}
             ${renderRange("Inventory refresh", "How often campaigns and Twitch-reported progress are reloaded.", "inventoryRefreshMinutes", settings.inventoryRefreshMinutes, 15, 180, 1, "minutes")}
@@ -1187,7 +1402,7 @@ function renderSettings(data) {
           </div>
         </section>
         <section class="soft-card section-card">
-          <div class="section-head"><div><h2>Service</h2><p>This container and its Twitch connection.</p></div></div>
+          <div class="section-head"><div><h2 id="serviceHeading" tabindex="-1">Service</h2><p>This container and its Twitch connection.</p></div></div>
           <div class="fact-list">
             ${renderFactRow("Twitch account", snapshot.account.statusText || (authenticated ? "Signed in" : "Not connected"))}
             ${renderFactRow("Miner", snapshot.miningActive && snapshot.account.browserRenewal?.proofExpired ? "Waiting for browser renewal" : snapshot.miningActive ? "Running" : "Stopped")}
@@ -1204,24 +1419,28 @@ function renderSettings(data) {
       </div>
       ${renderDiscordSettings(data.server.discord, !!settings.operationalAlerts)}
       <section class="soft-card section-card">
-        <h2>Reward filters</h2>
+        <h2 id="rewardHeading" tabindex="-1">Reward filters</h2>
         <p class="field-hint">Types are Twitch distribution metadata. Leave all unchecked to allow every type. Required prerequisites remain eligible; name exclusions block their dependent rewards. Open Reward Campaigns are view-only.</p>
         <fieldset id="rewardTypes"><legend>Allowed reward types</legend>
-          ${[...new Set([...(settings.allowedRewardTypes || []), ...snapshot.campaigns.flatMap(c => c.drops.flatMap(d => d.rewards.map(r => (r.type || "UNKNOWN").trim().toUpperCase())))])].sort().map(type => `<label class="reward-filter-option"><input type="checkbox" name="rewardType" id="reward-type-${attr(cssId(type))}" value="${attr(type)}" ${(ui.rewardTypeDraft ?? settings.allowedRewardTypes ?? []).includes(type) ? "checked" : ""}> ${esc(type)}</label>`).join("") || '<p>No reward types loaded yet. All types allowed.</p>'}
+          ${[...new Set([...(settings.allowedRewardTypes || []), ...(ui.rewardTypeDraft || []), ...snapshot.campaigns.flatMap(c => c.drops.flatMap(d => d.rewards.map(r => (r.type || "UNKNOWN").trim().toUpperCase())))])].sort().map(type => `<label class="reward-filter-option"><input type="checkbox" name="rewardType" id="reward-type-${attr(cssId(type))}" value="${attr(type)}" ${(ui.rewardTypeDraft ?? settings.allowedRewardTypes ?? []).includes(type) ? "checked" : ""}> ${esc(type)}</label>`).join("") || '<p>No reward types loaded yet. All types allowed.</p>'}
         </fieldset>
         <label for="excludedRewardNames">Exclude rewards by name</label>
         <textarea id="excludedRewardNames" rows="4" maxlength="20100" placeholder="One literal substring per line">${esc(ui.rewardNameDraft ?? (settings.excludedRewardNames || []).join("\n"))}</textarea>
         <p class="field-hint">Case-insensitive. Up to 100 names, 200 characters each.</p>
-        <button class="button button-primary" data-action="save-reward-filters" type="button">Save reward filters</button>
+        <div class="card-actions filter-actions">
+          <button class="button button-primary" data-action="save-reward-filters" type="button">Save reward filters</button>
+          <button class="button button-quiet" data-action="discard-reward-filters" type="button" ${hasRewardDraft() ? "" : "hidden"}>Discard changes</button>
+          <span class="field-hint" role="status" id="filterStatus">${hasRewardDraft() ? "Unsaved changes" : ""}</span>
+        </div>
       </section>
       <section class="soft-card section-card">
-        <div class="section-head"><div><h2>Auto Mode order</h2><p>Pinned games always come first. These groups decide the remaining route.</p></div></div>
+        <div class="section-head"><div><h2 id="autoHeading" tabindex="-1">Auto Mode order</h2><p>Pinned games always come first. These groups decide the remaining route.</p></div></div>
         <ol class="auto-list">
           ${settings.autoModePriorityOrder.map((option, index, order) => renderAutoPriority(option, index, order.length)).join("")}
         </ol>
       </section>
       <section class="soft-card section-card">
-        <div class="section-head"><div><h2>Resets</h2><p>Settings and the Twitch session are reset separately.</p></div></div>
+        <div class="section-head"><div><h2 id="resetHeading" tabindex="-1">Resets</h2><p>Settings and the Twitch session are reset separately.</p></div></div>
         <div class="setting-row">
           <div class="setting-copy"><h3>Restore runtime defaults</h3><p>Clears timing, priorities, exclusions, fallback, and log preferences. Twitch stays connected.</p></div>
           <button class="button button-quiet" data-action="reset-settings" type="button">Reset settings</button>
@@ -1234,13 +1453,17 @@ function renderSettings(data) {
     </div>`;
 }
 
+function hasRewardDraft() {
+  return ui.rewardNameDraft != null || ui.rewardTypeDraft != null;
+}
+
 function renderRange(title, description, key, value, min, max, step, unit) {
   return `
     <div class="setting-row">
       <div class="setting-copy"><h3>${esc(title)}</h3><p>${esc(description)}</p></div>
       <label class="range-setting">
-        <span class="range-top"><span>${min}–${max}</span><output id="${attr(key)}Output">${value} ${unit}</output></span>
-        <input type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-setting-range="${attr(key)}" data-unit="${attr(unit)}" aria-label="${attr(title)}">
+        <span class="range-top"><span>${min}–${max}</span><output id="${attr(key)}Output" for="${attr(key)}" aria-live="off">${value} ${unit}</output></span>
+        <input id="${attr(key)}" type="range" min="${min}" max="${max}" step="${step}" value="${value}" data-setting-range="${attr(key)}" data-unit="${attr(unit)}" aria-label="${attr(title)}" aria-valuetext="${value} ${unit}">
       </label>
     </div>`;
 }
@@ -1259,8 +1482,8 @@ function renderAutoPriority(option, index, length) {
       <span class="auto-index" aria-hidden="true">${index + 1}</span>
       <div class="auto-copy"><strong>${esc(option.title)}</strong><small>${esc(option.description)}</small></div>
       <div class="auto-actions">
-        <button class="tiny-button" type="button" data-action="move-auto" data-key="${attr(option.key)}" data-offset="-1" ${index === 0 ? "disabled" : ""} aria-label="Move ${attr(option.title)} earlier">↑</button>
-        <button class="tiny-button" type="button" data-action="move-auto" data-key="${attr(option.key)}" data-offset="1" ${index === length - 1 ? "disabled" : ""} aria-label="Move ${attr(option.title)} later">↓</button>
+        <button class="tiny-button" type="button" data-action="move-auto" data-key="${attr(option.key)}" data-offset="-1" ${index === 0 ? "disabled" : ""} aria-label="Move ${attr(option.title)} earlier">${moveIcon()}</button>
+        <button class="tiny-button" type="button" data-action="move-auto" data-key="${attr(option.key)}" data-offset="1" ${index === length - 1 ? "disabled" : ""} aria-label="Move ${attr(option.title)} later">${moveIcon()}</button>
       </div>
     </li>`;
 }
@@ -1273,12 +1496,22 @@ function renderFactRow(label, value) {
 
 function renderTimeline(activities, compact = false) {
   if (!activities.length) return renderTimelineEmpty();
-  return `<div class="timeline">${activities.map((activity) => `
-    <div class="activity-item">
-      <span class="activity-seed ${activity.state === "error" ? "is-error" : ""}">${activity.state === "error" ? "!" : "·"}</span>
-      <div class="activity-copy"><h4>${esc(activity.title)}</h4>${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}</div>
-      <time class="activity-time" datetime="${attr(activity.timestamp)}">${compact ? formatTime(activity.timestamp) : formatDateTime(activity.timestamp)}</time>
-    </div>`).join("")}</div>`;
+  const icons = new Map([
+    ["watching", [playIcon, "live"]],
+    ["claiming", [giftIcon, "claim"]],
+    ["findingchannel", [searchIcon, ""]],
+    ["selectingcampaign", [bloomIcon, ""]],
+    ["loadinginventory", [refreshIcon, ""]],
+    ["error", [alertIcon, "error"]],
+  ]);
+  return `<ol class="timeline ${compact ? "is-compact" : ""}">${activities.map((activity) => {
+    const [icon, tone] = icons.get(activity.state) || [clockIcon, ""];
+    return `<li class="activity-item">
+      <span class="activity-seed ${tone ? `is-${tone}` : ""}" aria-hidden="true">${icon()}</span>
+      <div class="activity-copy"><h3>${esc(activity.title)}</h3>${activity.detail ? `<p>${esc(activity.detail)}</p>` : ""}</div>
+      <time class="activity-time" datetime="${attr(activity.timestamp)}">${esc(compact ? formatTime(activity.timestamp) : formatDateTime(activity.timestamp))}</time>
+    </li>`;
+  }).join("")}</ol>`;
 }
 
 function renderTimelineEmpty() {
@@ -1289,19 +1522,19 @@ function emptyIcon() {
   return `<div class="empty-state-icon" aria-hidden="true">${sproutIcon()}</div>`;
 }
 
-function renderStat(label, value, note, tint, icon) {
-  const tintClass = ["twitch", "mint", "sky", "peach"].includes(tint) ? `tint-${tint}` : "tint-twitch";
-  return `<article class="soft-card stat-card ${tintClass}"><div class="stat-label"><span>${esc(label)}</span><span class="stat-icon">${icon}</span></div><div class="stat-value">${esc(value)}</div><p class="stat-note">${esc(note)}</p></article>`;
+function renderStat(label, value, icon, view) {
+  const content = icon + esc(label);
+  return `<div><dt>${view ? `<button type="button" data-view="${attr(view)}">${content}${arrowIcon()}</button>` : content}</dt><dd>${esc(value)}</dd></div>`;
 }
 
 function renderArt(campaign, rewardImage) {
   const imageUrl = safeUrl(rewardImage) || safeUrl(campaign.gameBoxArtUrl);
-  const initials = (campaign.gameName || "?").split(/\s+/).slice(0, 2).map((word) => word[0]).join("").toUpperCase();
-  return `<div class="game-art">${imageUrl ? `<img src="${attr(imageUrl)}" alt="" loading="lazy">` : esc(initials)}</div>`;
+  const initials = (campaign.gameName || "?").trim().split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0]).join("").toUpperCase();
+  return `<div class="game-art" aria-hidden="true">${esc(initials)}${imageUrl ? `<img src="${attr(imageUrl)}" alt="" loading="lazy">` : ""}</div>`;
 }
 
 function renderError(message) {
-  return `<div class="error-banner" role="alert"><span class="activity-seed">!</span><div><strong>Something needs attention</strong>${esc(message)}</div></div>`;
+  return `<div class="error-banner" role="alert"><span class="activity-seed" aria-hidden="true">${alertIcon()}</span><div><strong>Something needs attention</strong>${esc(message)}</div></div>`;
 }
 
 function renderFilteredEmpty(hasCampaigns, snapshot) {
@@ -1310,28 +1543,61 @@ function renderFilteredEmpty(hasCampaigns, snapshot) {
     : snapshot.phase === "loadinginventory" ? "Checking for campaigns…"
     : snapshot.inventoryComplete ? "The latest check returned no timed campaigns. Check again later."
     : "Campaign coverage is still incomplete. Refresh inventory to check again.";
-  return `<div class="empty-state"><div>${emptyIcon()}<h3>${hasCampaigns ? "No campaigns match" : "No campaigns loaded"}</h3><p>${detail}</p></div></div>`;
+  const connect = !hasCampaigns && !snapshot.account.authenticated;
+  return `<div class="empty-state"><div>${emptyIcon()}<h3>${hasCampaigns ? "No campaigns match" : "No campaigns loaded"}</h3><p>${detail}</p>
+    ${connect ? '<div class="empty-actions"><button class="button button-quiet" type="button" data-view="overview">Go to Overview</button></div>' : ""}
+  </div></div>`;
 }
 
-function renderUnavailable(message) {
-  return `<div class="page-stack"><section class="soft-card empty-state"><div>${emptyIcon()}<h3>The local host is out of reach</h3><p>${esc(message)} The page will keep trying.</p></div></section></div>`;
+function renderUnavailable() {
+  return `<div class="page-stack"><section class="soft-card empty-state"><div>${emptyIcon()}<h2>The local host is out of reach</h2>
+    <p role="status">Check your connection to the miner. This page will keep trying.</p>
+    <div class="empty-actions"><button class="button button-quiet" data-action="retry-state" type="button">Retry now</button></div>
+  </div></section></div>`;
 }
 
 /* Events ------------------------------------------------------------------ */
 
+function closeChannelPicker() {
+  ui.channelPickerOpen = false;
+  render();
+  app.querySelector('[data-action="find-channel"]')?.focus();
+}
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && ui.channelPickerOpen && event.target.closest('.watch-panel')) closeChannelPicker();
+});
+
+// Keep the locally rendered initials when Twitch artwork fails to load.
+app.addEventListener?.("error", event => {
+  if (event.target.matches(".game-art img")) event.target.remove();
+}, true);
+
 async function handleClick(event) {
+  if (event.target.closest(".skip-link")) {
+    event.preventDefault();
+    app.focus({preventScroll: true});
+    window.scrollTo({top: 0, behavior: "auto"});
+    return;
+  }
   const viewButton = event.target.closest("[data-view]");
   if (viewButton) {
+    event.preventDefault();
     showView(viewButton.dataset.view);
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    window.scrollTo({ top: 0, behavior: reducedMotion ? "auto" : "smooth" });
+    if (viewButton.dataset.id) focusSection(viewButton.dataset.id);
     return;
   }
 
   const button = event.target.closest("[data-action]");
-  if (!button) return;
+  if (!button || button.getAttribute?.("aria-disabled") === "true") return;
   const action = button.dataset.action;
   try {
+    if (action === "retry-state") {
+      button.textContent = "Retrying…";
+      button.setAttribute("aria-disabled", "true");
+      await loadState(true);
+      return;
+    }
     if (action === "discord-edit") {
       if (!ui.pendingCommands.has("/api/notifications/discord/save")) document.querySelector("#discordDialog").showModal();
       return;
@@ -1345,14 +1611,34 @@ async function handleClick(event) {
     }
     if (action === "toggle-theme") toggleTheme();
     if (action === "save-reward-filters") {
+      const nameDraft = ui.rewardNameDraft;
+      const typeDraft = ui.rewardTypeDraft;
       const excludedRewardNames = document.querySelector("#excludedRewardNames").value.split(/\r?\n/).map(v => v.trim()).filter(Boolean);
       const allowedRewardTypes = [...document.querySelectorAll('input[name="rewardType"]:checked')].map(input => input.value);
-      await command("/api/settings", {excludedRewardNames, allowedRewardTypes}, "Reward filters saved");
-      ui.rewardNameDraft = null; ui.rewardTypeDraft = null; render();
+      if (await command("/api/settings", {excludedRewardNames, allowedRewardTypes}, "Reward filters saved")) {
+        if (ui.rewardNameDraft === nameDraft) ui.rewardNameDraft = null;
+        if (ui.rewardTypeDraft === typeDraft) ui.rewardTypeDraft = null;
+        render();
+      }
+    }
+    if (action === "discard-reward-filters") {
+      ui.rewardNameDraft = ui.rewardTypeDraft = null;
+      // An in-place edit may never have been rendered. Force the original values back into the form.
+      ui.renderedMarkup = "";
+      render();
+      app.querySelector("#excludedRewardNames").focus();
     }
     if (action === "reload-history") await loadClaimHistory();
-    if (action === "connect") { ui.loginOptionsOpen = true; showView("overview"); }
-    if (action === "close-login-options") { ui.loginOptionsOpen = false; render(); }
+    if (action === "connect") {
+      ui.loginOptionsOpen = true;
+      showView("overview");
+      document.getElementById("loginHeading")?.focus({preventScroll: true});
+    }
+    if (action === "close-login-options") {
+      ui.loginOptionsOpen = false;
+      render();
+      (app.querySelector('[data-action="connect"]') || pageTitle).focus();
+    }
     if (action === "connect-tv") { await command("/api/auth/tv/start"); ui.loginOptionsOpen = false; showView("overview"); }
     if (action === "open-approval" && await command("/api/auth/dashboard/activate")) window.location.assign("/browser-login.html?activation");
     if (action === "connect-helper") { await command("/api/auth/browser/start"); ui.loginOptionsOpen = false; showView("overview"); }
@@ -1362,8 +1648,21 @@ async function handleClick(event) {
     if (action === "start") await command("/api/miner/start");
     if (action === "stop") await command("/api/miner/stop");
     if (action === "refresh") await command("/api/inventory/refresh", {}, "Refreshing inventory");
-    if (action === "find-channel") {
+    if (action === "toggle-watch-drops") {
+      const id = ui.data.snapshot.activeCampaign?.id;
+      ui.collapsedWatchId = ui.collapsedWatchId === id ? null : id;
+      render();
+    }
+    if (action === "find-channel" || action === "refresh-channels") {
+      if (action === "find-channel" && ui.channelPickerOpen) {
+        closeChannelPicker();
+        return;
+      }
       ui.channelPickerOpen = true;
+      if (ui.data.snapshot.channelSearchInProgress || ui.channelPickerLoading || ui.preview) {
+        render();
+        return;
+      }
       ui.channelPickerLoading = true;
       render();
       try {
@@ -1376,9 +1675,7 @@ async function handleClick(event) {
     if (action === "select-channel") {
       const channelId = Number(button.dataset.id);
       if (!Number.isSafeInteger(channelId) || channelId <= 0) throw new Error("The selected channel ID is invalid.");
-      await command("/api/channels/select", { channelId });
-      ui.channelPickerOpen = false;
-      render();
+      if (await command("/api/channels/select", { channelId })) closeChannelPicker();
     }
     if (action === "toggle-drops") {
       const id = button.dataset.id;
@@ -1391,8 +1688,18 @@ async function handleClick(event) {
     if (action === "toggle-priority-panel") { ui.prioritiesExpanded = !ui.prioritiesExpanded; render(); }
     if (action === "move-priority") await command("/api/priorities/move", { gameName: button.dataset.game, offset: Number(button.dataset.offset) });
     if (action === "clear-priorities" && await ask("Clear all game priorities?", "This removes your saved game order, including categories waiting for future campaigns. Auto Mode will choose the next game.", "Clear priorities")) await command("/api/priorities/clear");
-    if (action === "campaign-page") { ui.campaignPage += Number(button.dataset.offset); render(); }
-    if (action === "reward-page") { ui.rewardPage += Number(button.dataset.offset); render(); }
+    if (action === "jump-section") focusSection(button.dataset.id);
+    if (action === "campaign-page" || action === "history-page") {
+      const group = action === "campaign-page" ? "campaign" : "history";
+      ui[`${group}Page`] += Number(button.dataset.offset);
+      render();
+      focusSection(`${group}Results`);
+    }
+    if (action === "reward-page") {
+      ui.rewardPage += Number(button.dataset.offset);
+      render();
+      focusSection("rewardCampaignHeading");
+    }
     if (action === "toggle-rewards") { ui.rewardsExpanded = !ui.rewardsExpanded; render(); }
     if (action === "toggle-reward-details") {
       const id = button.dataset.id;
@@ -1407,16 +1714,41 @@ async function handleClick(event) {
       ui.campaignFilter = button.dataset.filter;
       render();
     }
+    if (action === "history-filter") {
+      ui.historyPage = 0;
+      ui.historyFilter = button.dataset.filter;
+      render();
+    }
+    if (action === "clear-campaign" || action === "clear-history") {
+      const group = action === "clear-campaign" ? "campaign" : "history";
+      ui[`${group}Page`] = 0;
+      ui[`${group}Filter`] = "all";
+      ui[`${group}Search`] = "";
+      render();
+      app.querySelector(`#${group}Search`)?.focus();
+    }
     if (action === "toggle-setting") await command("/api/settings", { [button.dataset.key]: button.dataset.enabled !== "true" }, "Setting saved");
     if (action === "move-auto") await command("/api/settings/auto-priority/move", { key: button.dataset.key, offset: Number(button.dataset.offset) });
     if (action === "copy-code") await copyText(button.dataset.code, "Device code copied");
     if (action === "copy-logs") await copyText(document.querySelector("#logBody")?.textContent || "", "Logs copied");
     if (action === "clear-logs" && await ask("Clear local logs?", "This removes the bounded diagnostic log from the persistent volume.", "Clear logs")) await command("/api/logs/clear", {}, "Logs cleared");
-    if (action === "reset-settings" && await ask("Restore runtime defaults?", "Your Twitch login stays connected, but priorities, exclusions, fallback, timing, and log preferences return to defaults.", "Reset settings")) await command("/api/settings/reset", {}, "Settings restored");
+    if (action === "reset-settings" && await ask("Restore runtime defaults?", "Your Twitch login stays connected. Game priorities, reward filters, exclusions, timing and other preferences return to defaults.", "Reset settings")) {
+      if (await command("/api/settings/reset", {}, "Settings restored")) {
+        ui.rewardNameDraft = ui.rewardTypeDraft = null;
+        render();
+      }
+    }
     if (action === "reset-session" && await ask("Sign out of Twitch?", "Mining stops and the encrypted session, game priorities, and campaign exclusions are cleared.", "Sign out & reset")) await command("/api/session/reset", {}, "Twitch session reset");
   } catch (error) {
     toast(error.message || "The action could not be completed.", true);
   }
+}
+
+function focusSection(id) {
+  const target = document.getElementById(id);
+  if (!target) return;
+  target.focus({preventScroll: true});
+  target.scrollIntoView({block: "start"});
 }
 
 function toggleTheme() {
@@ -1439,16 +1771,50 @@ function renderThemeToggle() {
 }
 
 function handleInput(event) {
-  if (["campaignSearch", "gameSearch"].includes(event.target.id)) {
-    if (event.target.id === "gameSearch") cancelGameSearch();
-    ui[event.target.id] = event.target.value;
-    if (event.target.id === "campaignSearch") ui.campaignPage = 0;
-    render();
+  if (event.target.id === "excludedRewardNames" || event.target.name === "rewardType") {
+    const {excludedRewardNames = [], allowedRewardTypes = []} = ui.data.settings;
+    if (event.target.id === "excludedRewardNames") {
+      ui.rewardNameDraft = event.target.value === excludedRewardNames.join("\n") ? null : event.target.value;
+    } else {
+      const checked = [...app.querySelectorAll('input[name="rewardType"]:checked')].map(input => input.value);
+      const unchanged = checked.length === allowedRewardTypes.length && checked.every(type => allowedRewardTypes.includes(type));
+      ui.rewardTypeDraft = unchanged ? null : checked;
+    }
+    const status = app.querySelector("#filterStatus");
+    const message = hasRewardDraft() ? "Unsaved changes" : "";
+    if (status.textContent !== message) status.textContent = message;
+    app.querySelector('[data-action="discard-reward-filters"]').hidden = !hasRewardDraft();
+    return;
   }
-  if (event.target.matches("[data-setting-range]")) {
-    const output = document.querySelector(`#${event.target.dataset.settingRange}Output`);
-    if (output) output.textContent = `${event.target.value} ${event.target.dataset.unit}`;
+  if (["campaignSearch", "gameSearch", "historySearch"].includes(event.target.id)) {
+    // Keep the original search field, keyboard, composition and native undo stack alive.
+    const {id, value} = event.target;
+    ui[id] = value;
+    ui.renderedMarkup = null;
+    if (id === "gameSearch") {
+      cancelGameSearch();
+      app.querySelector("#gameMatches").innerHTML = renderCategoryMatches(ui.data);
+    } else if (id === "campaignSearch") {
+      ui.campaignPage = 0;
+      app.querySelector("#campaignMatches").innerHTML = renderCampaignMatches(ui.data.snapshot);
+    } else {
+      ui.historyPage = 0;
+      app.querySelector("#historyMatches").innerHTML = renderClaimMatches(ui.historyRecords);
+    }
+    return;
   }
+  if (event.target.matches("[data-setting-range]")) updateTimingLabel(event.target);
+}
+
+function updateTimingLabel(input) {
+  const label = `${input.value} ${input.dataset.unit}`;
+  input.ariaValueText = label;
+  setText(document.querySelector(`#${input.dataset.settingRange}Output`), label);
+}
+
+function restoreTiming(input) {
+  input.value = String(ui.data.settings[input.dataset.settingRange]);
+  updateTimingLabel(input);
 }
 
 async function handleChange(event) {
@@ -1459,17 +1825,28 @@ async function handleChange(event) {
     render();
     return;
   }
-  if (event.target.matches("[data-priority-game]")) {
-    try {
-      if (!event.target.checkValidity() || !Number.isInteger(Number(event.target.value))) throw new Error("Enter a position within the saved list.");
-      await command("/api/priorities/set", { gameName: event.target.dataset.priorityGame, priority: Number(event.target.value) }, "Priority order saved");
-    } catch (error) { toast(error.message, true); }
-    return;
-  }
-  if (!event.target.matches("[data-setting-range]")) return;
+  const input = event.target;
+  if (!input.matches("[data-setting-range], [data-priority-game]")) return;
+  const {priorityGame, settingRange} = input.dataset;
+  const value = input.value;
+  const account = ui.data.snapshot.account.userId;
   try {
-    await command("/api/settings", { [event.target.dataset.settingRange]: Number(event.target.value) }, "Timing saved");
+    if (priorityGame) {
+      if (!value || !input.checkValidity() || !Number.isInteger(Number(value))) throw new Error("Enter a position within the saved list.");
+      await command("/api/priorities/set", {gameName: priorityGame, priority: Number(value)}, "Priority order saved");
+    } else {
+      await command("/api/settings", {[settingRange]: Number(value)}, "Timing saved");
+    }
   } catch (error) {
+    if (account !== ui.data.snapshot.account.userId) return;
+    // A live refresh may have replaced the input, or the user may already be editing again.
+    const current = document.getElementById(input.id);
+    if (current && current.value === value) {
+      if (priorityGame) {
+        const index = ui.data.settings.selectedGamePriority.indexOf(priorityGame);
+        if (index >= 0) current.value = index + 1;
+      } else if (ui.rangePointer == null) restoreTiming(current);
+    }
     toast(error.message, true);
   }
 }
@@ -1594,7 +1971,7 @@ function command(path, body = {}, successMessage = "") {
 
 async function sendCommand(path, body, successMessage) {
   if (ui.preview) {
-    toast("Preview mode is read-only. Remove ?preview=1 to control the miner.");
+    toast("Preview is read-only. Choose Exit preview to control the miner.");
     return;
   }
   const commandKey = path === "/api/notifications/discord/save" ? path : `${path}:${JSON.stringify(body)}`;
@@ -1618,6 +1995,8 @@ async function sendCommand(path, body, successMessage) {
 }
 
 function ask(title, message, confirmLabel) {
+  const opener = document.activeElement?.dataset.action;
+  const view = ui.view;
   document.querySelector("#confirmTitle").textContent = title;
   document.querySelector("#confirmMessage").textContent = message;
   document.querySelector("#confirmButton").textContent = confirmLabel;
@@ -1626,7 +2005,12 @@ function ask(title, message, confirmLabel) {
   confirmDialog.returnValue = "";
   confirmDialog.showModal();
   return new Promise((resolve) => {
-    confirmDialog.addEventListener("close", () => resolve(confirmDialog.returnValue === "confirm"), { once: true });
+    confirmDialog.addEventListener("close", () => {
+      if (opener && view === ui.view && (document.activeElement === document.body || confirmDialog.contains(document.activeElement))) {
+        (app.querySelector(`[data-action="${CSS.escape(opener)}"]`) || pageTitle).focus();
+      }
+      resolve(confirmDialog.returnValue === "confirm");
+    }, { once: true });
   });
 }
 
@@ -1645,10 +2029,14 @@ async function copyText(value, message) {
 }
 
 function toast(message, error = false) {
+  const region = document.querySelector("#toastRegion");
+  if (region.lastElementChild?.textContent === message) return;
+  if (region.childElementCount >= 2) region.firstElementChild.remove();
   const element = document.createElement("div");
+  if (error) element.setAttribute("role", "alert");
   element.className = `toast ${error ? "is-error" : ""}`;
   element.textContent = message;
-  document.querySelector("#toastRegion").append(element);
+  region.append(element);
   window.setTimeout(() => element.remove(), 3600);
 }
 
@@ -1692,6 +2080,10 @@ function previewState() {
     campaign({ id: "harbor-lights", name: "Harbor Lights", gameName: "Sea of Thieves", drop: "Lantern Set", reward: "Harbor Lantern", minutes: 0, progress: 0, priorityIndex: -1, endsIn: 3000 }),
   ];
   const preview = {
+    previewClaims: [
+      {game: "Warframe", campaign: "Solstice Relay", reward: "Relay Beacon", state: "confirmed", recordedAt: iso(-31)},
+      {game: "Palia", campaign: "Village Festival", reward: "Lantern", state: "confirmed", recordedAt: iso(-146)},
+    ],
     server: { version: "0.1.0", now: iso(), uptimeSeconds: 28420 },
     settings: {
       watchIntervalSeconds: 59,
@@ -1712,6 +2104,7 @@ function previewState() {
     },
     snapshot: {
       phase: "watching",
+      progressStatus: "confirmed",
       miningRequested: true,
       sessionHealth: {renewalMode:"docker_sdk", restartCapable:true, validatedAt:iso(-8), renewedAt:iso(-8),
         nextValidationAt:iso(52), nextRenewalAt:iso(30), proofExpiresAt:iso(44)},
@@ -1806,6 +2199,7 @@ function previewState() {
     rewardGroups: [{ rewardNames: ["Celebration Chat Badge", "Community Emote"], timesEarned: 2 }],
   }] : [];
   if (variant !== "active") {
+    preview.snapshot.miningRequested = false;
     preview.snapshot.dropsClaimedThisSession = 0;
     preview.snapshot.activity = [];
     preview.logs = [];
@@ -1907,7 +2301,14 @@ function esc(value) {
 
 const attr = esc;
 
-function playIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 7 8 5-8 5V7Z"></path></svg>'; }
+function moveIcon() { return '<svg class="move-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"></path></svg>'; }
+function closeIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"></path></svg>'; }
+function externalIcon() { return '<svg class="external-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"></path></svg>'; }
+function arrowIcon() { return '<svg class="row-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>'; }
+function chevronIcon() { return '<svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>'; }
+function switchIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h17l-4-4M21 16H4l4 4"></path></svg>'; }
+function alertIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v6m0 3v.2"></path></svg>'; }
+function playIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7V5Z"></path></svg>'; }
 function refreshIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"></path><path d="M18.2 15a7 7 0 1 1-.3-6.4L20 12"></path></svg>'; }
 function linkIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.2 1.2"></path><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.2-1.2"></path></svg>'; }
 function searchIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg>'; }
@@ -1916,8 +2317,3 @@ function bloomIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path
 function giftIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10h16v10H4zM3 6h18v4H3zM12 6v14M12 6H8.5A2.5 2.5 0 1 1 11 3.5L12 6Zm0 0h3.5A2.5 2.5 0 1 0 13 3.5L12 6Z"></path></svg>'; }
 function clockIcon() { return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4l3 2"></path></svg>'; }
 function sproutIcon() { return '<svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 40V20M24 29c-8 0-13-4-13-12 8 0 13 4 13 12Zm0-6c0-8 6-12 13-12 0 8-5 12-13 12Z"></path></svg>'; }
-
-document.addEventListener("input", event => {
-  if (event.target.id === "excludedRewardNames") ui.rewardNameDraft = event.target.value;
-  if (event.target.name === "rewardType") ui.rewardTypeDraft = [...document.querySelectorAll('input[name="rewardType"]:checked')].map(input => input.value);
-});
